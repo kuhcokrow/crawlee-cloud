@@ -7,6 +7,7 @@
  *   dev              Run Actor with hot reload
  *   push             Push Actor to platform
  *   call <actor>     Call a remote Actor
+ *   abort [run-id]   Abort a run or all active runs (--all)
  *   logs <run-id>    View run logs
  *   status <run-id>  Check run status
  *   login            Authenticate with platform
@@ -21,6 +22,7 @@ import { runCommand } from './commands/run.js';
 import { devCommand } from './commands/dev.js';
 import { pushCommand } from './commands/push.js';
 import { callCommand } from './commands/call.js';
+import { abortCommand } from './commands/abort.js';
 import { logsCommand } from './commands/logs.js';
 import { statusCommand } from './commands/status.js';
 import { loginCommand } from './commands/login.js';
@@ -47,6 +49,7 @@ program.addCommand(runCommand);
 program.addCommand(devCommand);
 program.addCommand(pushCommand);
 program.addCommand(callCommand);
+program.addCommand(abortCommand);
 program.addCommand(logsCommand);
 program.addCommand(statusCommand);
 program.addCommand(loginCommand);

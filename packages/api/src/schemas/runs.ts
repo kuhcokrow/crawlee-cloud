@@ -40,3 +40,14 @@ export const RunsHistogramQuerySchema = z.object({
 });
 
 export type RunsHistogramQuery = z.infer<typeof RunsHistogramQuerySchema>;
+
+/**
+ * Request body for POST /v2/actor-runs/abort-all.
+ * Defaults to aborting both READY (queued) and RUNNING runs in the active workspace.
+ */
+export const AbortAllRunsBodySchema = z.object({
+  actorId: z.string().min(1).max(64).optional(),
+  statuses: z.array(z.enum(['READY', 'RUNNING'])).min(1).max(2).optional(),
+});
+
+export type AbortAllRunsBody = z.infer<typeof AbortAllRunsBodySchema>;

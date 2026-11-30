@@ -7,11 +7,17 @@ import { nanoid } from 'nanoid';
 import { query, getClient } from '../db/index.js';
 import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
-import { UpdateRunSchema, ListRunsQuerySchema, RunsHistogramQuerySchema } from '../schemas/runs.js';
+import {
+  UpdateRunSchema,
+  ListRunsQuerySchema,
+  RunsHistogramQuerySchema,
+  AbortAllRunsBodySchema,
+} from '../schemas/runs.js';
 import { config } from '../config.js';
 import { computeYourCostUsd, type CostWindow } from '../lib/run-cost.js';
 import {
   getRequestWorkspace,
+  requireWorkspaceRole,
   buildWorkspaceWhere,
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
@@ -268,6 +274,91 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
           total: parseInt(r.total, 10),
           failed: parseInt(r.failed, 10),
         })),
+      },
+    };
+  });
+
+  /**
+   * POST /v2/actor-runs/abort-all - Abort all active (RUNNING and/or READY) runs
+   * in the active workspace, optionally scoped to a single actor or status subset.
+   *
+   * Static path is registered before `/actor-runs/:runId` so Fastify's router
+   * matches "abort-all" literally rather than as a runId.
+   */
+  fastify.post('/actor-runs/abort-all', async (request) => {
+    const body = AbortAllRunsBodySchema.parse(request.body ?? {});
+    const ws = await getRequestWorkspace(request);
+    await requireWorkspaceRole(request, ws.orgId, 'member');
+
+    const statuses = Array.from(new Set(body.statuses ?? ['READY', 'RUNNING']));
+    const params: unknown[] = [];
+    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params);
+    const where: string[] = [wsWhere];
+
+    params.push(statuses);
+    where.push(`status = ANY($${params.length}::text[])`);
+
+    if (body.actorId !== undefined) {
+      params.push(body.actorId);
+      where.push(`actor_id = $${params.length}`);
+    }
+
+    // Lock matching rows first via FOR UPDATE so a runner claiming READY runs
+    // with FOR UPDATE SKIP LOCKED cannot race with the bulk abort, and so
+    // RETURNING carries the exact pre-update status for accurate counts +
+    // targeted Redis run:abort fan-out (only RUNNING runs need container stop).
+    const result = await query<{ id: string; previous_status: string }>(
+      `UPDATE runs r
+       SET status = 'ABORTED', finished_at = NOW(), modified_at = NOW()
+       FROM (
+         SELECT id, status
+         FROM runs
+         WHERE ${where.join(' AND ')}
+         FOR UPDATE
+       ) t
+       WHERE r.id = t.id
+       RETURNING r.id, t.status AS previous_status`,
+      params
+    );
+
+    const abortedRunIds: string[] = [];
+    const runningRunIds: string[] = [];
+    let abortedQueuedCount = 0;
+
+    for (const row of result.rows) {
+      abortedRunIds.push(row.id);
+      if (row.previous_status === 'RUNNING') {
+        runningRunIds.push(row.id);
+      } else {
+        abortedQueuedCount++;
+      }
+    }
+
+    // Notify owning runners to stop containers / in-flight pulls for every
+    // aborted RUNNING run. Bounded chunks keep Redis pipelining polite under
+    // large bulk aborts; best-effort since DB status is already terminal.
+    const PUBLISH_CHUNK_SIZE = 50;
+    for (let i = 0; i < runningRunIds.length; i += PUBLISH_CHUNK_SIZE) {
+      const chunk = runningRunIds.slice(i, i + PUBLISH_CHUNK_SIZE);
+      const settled = await Promise.allSettled(
+        chunk.map((runId) => redis.publish('run:abort', runId))
+      );
+      for (let j = 0; j < settled.length; j++) {
+        const outcome = settled[j];
+        if (outcome && outcome.status === 'rejected') {
+          fastify.log.warn(
+            `Failed to publish run:abort for ${chunk[j]}: ${(outcome.reason as Error)?.message ?? String(outcome.reason)}`
+          );
+        }
+      }
+    }
+
+    return {
+      data: {
+        abortedCount: abortedRunIds.length,
+        abortedRunningCount: runningRunIds.length,
+        abortedQueuedCount,
+        abortedRunIds,
       },
     };
   });
@@ -754,7 +845,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       WITH updated AS (
         UPDATE runs
         SET status = 'ABORTED', finished_at = NOW(), modified_at = NOW()
-        WHERE id = $1 AND status = 'RUNNING' AND ${accessWhere}
+        WHERE id = $1 AND status IN ('READY', 'RUNNING') AND ${accessWhere}
         RETURNING *
       )
       SELECT r.*, d.item_count AS default_dataset_item_count

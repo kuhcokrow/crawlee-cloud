@@ -237,16 +237,19 @@ function RunDetail() {
   }, [logs, tab, run]);
 
   async function handleAbort() {
+    const isQueued = run?.status === 'READY';
     const ok = await confirm({
       tone: 'warn',
-      title: 'Abort this run?',
-      description:
-        'The container will be sent SIGTERM and given a short grace period before being killed. Data already written stays.',
+      title: isQueued ? 'Cancel this queued run?' : 'Abort this run?',
+      description: isQueued
+        ? 'This queued run will be aborted before a runner picks it up.'
+        : 'The container will be sent SIGTERM and given a short grace period before being killed. Data already written stays.',
       confirmLabel: 'abort run',
     });
     if (!ok) return;
     try {
-      await abortRun(id);
+      const aborted = await abortRun(id);
+      setRun(aborted);
       toast.success('Run aborted');
     } catch (err) {
       toast.error('Failed to abort run', { description: (err as Error).message });

@@ -3,10 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Ban,
   Check,
   ChevronLeft,
   ChevronRight,
   Database,
+  Loader2,
   Play,
   RotateCcw,
   RotateCw,
@@ -16,7 +18,7 @@ import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
 import type { Actor, Run } from '@/lib/api';
-import { getActors, getRunCosts, listRuns, rerunRun } from '@/lib/api';
+import { abortAllRuns, abortRun, getActors, getRunCosts, listRuns, rerunRun } from '@/lib/api';
 import { FETCH_ALL_LIMIT, PAGE_SIZE } from '@/lib/constants';
 import { RERUNNABLE, bulkRerunTargets } from '@/lib/rerun-targets';
 import { cn } from '@/lib/utils';
@@ -62,6 +64,8 @@ const POLL_RUNS_MS = 5_000;
 
 /** Statuses whose cost is computable — mirrors the /costs endpoint filter. */
 const COST_TERMINAL = new Set<Run['status']>(['SUCCEEDED', 'FAILED', 'TIMED-OUT', 'ABORTED']);
+/** Statuses that can be aborted from the dashboard (both queued and running). */
+const ABORTABLE = new Set<Run['status']>(['READY', 'RUNNING']);
 
 // RERUNNABLE / bulkRerunTargets live in @/lib/rerun-targets: the chain
 // collapsing they implement is what keeps the operator from being shown
@@ -104,6 +108,8 @@ export default function RunsPage() {
   const [rerunDoneIds, setRerunDoneIds] = useState<Set<string>>(new Set());
   // Bulk rerun progress; null = idle. Drives the header button's label.
   const [bulkRerun, setBulkRerun] = useState<{ done: number; total: number } | null>(null);
+  const [abortingAll, setAbortingAll] = useState(false);
+  const [abortingIds, setAbortingIds] = useState<Set<string>>(new Set());
   // Ids we've already asked the /costs endpoint about, so the 5s poll only
   // fetches newly-finished runs. A terminal run's cost is a one-shot fetch:
   // it can drift slightly while droplet siblings are still running, but the
@@ -315,6 +321,67 @@ export default function RunsPage() {
     await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
   }
 
+  async function handleAbortOne(run: Run) {
+    const id = run.id;
+    if (abortingAll || abortingIds.has(id)) return;
+    const isQueued = run.status === 'READY';
+    const ok = await confirm({
+      tone: 'warn',
+      title: isQueued ? 'Cancel this queued run?' : 'Abort this run?',
+      description: isQueued
+        ? 'This queued run will be aborted before a runner picks it up.'
+        : 'The container will be sent SIGTERM and given a short grace period before being killed. Data already written stays.',
+      confirmLabel: 'abort run',
+    });
+    if (!ok) return;
+    setAbortingIds((prev) => new Set(prev).add(id));
+    try {
+      await abortRun(id);
+      toast.success('Run aborted');
+      await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+    } catch (err) {
+      toast.error('Failed to abort run', { description: (err as Error).message });
+    } finally {
+      setAbortingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  async function handleAbortAll() {
+    const activeTotal = counts.running + counts.queued;
+    if (abortingAll || activeTotal === 0) return;
+    const parts = [
+      counts.running > 0 ? `${counts.running.toLocaleString()} running` : null,
+      counts.queued > 0 ? `${counts.queued.toLocaleString()} queued` : null,
+    ].filter(Boolean);
+    const ok = await confirm({
+      tone: 'danger',
+      title: `Abort all ${activeTotal.toLocaleString()} active run${activeTotal === 1 ? '' : 's'}?`,
+      description: `This will abort ${parts.join(' and ')} run${activeTotal === 1 ? '' : 's'} in the current workspace. Running containers will receive SIGTERM; queued runs will be cancelled before starting. Data already written stays.`,
+      confirmLabel: `abort all (${activeTotal.toLocaleString()})`,
+    });
+    if (!ok) return;
+    setAbortingAll(true);
+    try {
+      const res = await abortAllRuns();
+      if (res.abortedCount === 0) {
+        toast.info('No active runs to abort');
+      } else {
+        toast.success(`Aborted ${res.abortedCount} run${res.abortedCount === 1 ? '' : 's'}`, {
+          description: `${res.abortedRunningCount} running, ${res.abortedQueuedCount} queued`,
+        });
+      }
+      await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+    } catch (err) {
+      toast.error('Failed to abort runs', { description: (err as Error).message });
+    } finally {
+      setAbortingAll(false);
+    }
+  }
+
   // First mount: kick off counts + actors. Page load happens via the
   // status-filter effect, which fires on mount with the default 'all' filter.
   useEffect(() => {
@@ -397,6 +464,7 @@ export default function RunsPage() {
   // Same chain-deduped list the handler fires, so the label never
   // promises more reruns than actually get sent.
   const rerunnableOnPage = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds).length;
+  const activeCount = counts.running + counts.queued;
 
   return (
     <div className="space-y-6">
@@ -425,6 +493,21 @@ export default function RunsPage() {
           >
             <RotateCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> refresh
           </button>
+          {activeCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleAbortAll()}
+              disabled={abortingAll || loading}
+              className="h-8 px-3 inline-flex items-center gap-1.5 text-[12px] font-mono uppercase tracking-wider border border-fail/40 text-fail hover:bg-fail/10 rounded-sm disabled:opacity-50"
+            >
+              {abortingAll ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Ban className="h-3.5 w-3.5" />
+              )}
+              {abortingAll ? 'aborting...' : `abort all (${activeCount.toLocaleString()})`}
+            </button>
+          )}
           {statusFilter === 'failed' && rerunnableOnPage > 0 && (
             <button
               type="button"
@@ -669,6 +752,21 @@ export default function RunsPage() {
                       )}
                     </td>
                     <td className="px-2 py-3 text-center">
+                      {ABORTABLE.has(run.status) && (
+                        <button
+                          type="button"
+                          title={run.status === 'READY' ? 'Cancel queued run' : 'Abort running run'}
+                          disabled={abortingIds.has(run.id) || abortingAll}
+                          onClick={() => void handleAbortOne(run)}
+                          className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
+                        >
+                          {abortingIds.has(run.id) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Ban className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      )}
                       {RERUNNABLE.has(run.status) &&
                         (rerunDoneIds.has(run.id) ? (
                           // The origin row stays terminal after a rerun; the

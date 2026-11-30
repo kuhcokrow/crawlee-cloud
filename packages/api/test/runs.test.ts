@@ -419,6 +419,132 @@ describe('Actor Runs Routes', () => {
 
       expect(mockPublish).not.toHaveBeenCalled();
     });
+
+    it('allows aborting queued (READY) runs as well as RUNNING runs', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [createRunRow({ status: 'ABORTED', started_at: null, finished_at: new Date() })],
+      });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/run-queued/abort',
+      });
+
+      expect(response.statusCode).toBe(200);
+      const sql = (mockQuery.mock.calls[0]?.[0] as string) ?? '';
+      expect(sql).toContain("status IN ('READY', 'RUNNING')");
+    });
+  });
+
+  describe('POST /v2/actor-runs/abort-all', () => {
+    it('aborts both RUNNING and READY runs and publishes run:abort only for RUNNING runs', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          { id: 'run-running-1', previous_status: 'RUNNING' },
+          { id: 'run-queued-1', previous_status: 'READY' },
+          { id: 'run-running-2', previous_status: 'RUNNING' },
+          { id: 'run-queued-2', previous_status: 'READY' },
+        ],
+      });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/abort-all',
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body);
+      expect(body.data).toEqual({
+        abortedCount: 4,
+        abortedRunningCount: 2,
+        abortedQueuedCount: 2,
+        abortedRunIds: ['run-running-1', 'run-queued-1', 'run-running-2', 'run-queued-2'],
+      });
+
+      // Default statuses cover both READY and RUNNING, scoped to caller workspace.
+      const sql = (mockQuery.mock.calls[0]?.[0] as string) ?? '';
+      const params = mockQuery.mock.calls[0]?.[1] as unknown[];
+      expect(sql).toContain('FOR UPDATE');
+      expect(sql).toContain('status = ANY($2::text[])');
+      expect(params).toEqual(['test-user-id', ['READY', 'RUNNING']]);
+
+      // Only RUNNING runs need a container-stop signal via Redis.
+      expect(mockPublish).toHaveBeenCalledTimes(2);
+      expect(mockPublish).toHaveBeenCalledWith('run:abort', 'run-running-1');
+      expect(mockPublish).toHaveBeenCalledWith('run:abort', 'run-running-2');
+    });
+
+    it('supports optional actorId and statuses filters', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [{ id: 'run-queued-1', previous_status: 'READY' }],
+      });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/abort-all',
+        payload: { actorId: 'actor-42', statuses: ['READY'] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body);
+      expect(body.data).toEqual({
+        abortedCount: 1,
+        abortedRunningCount: 0,
+        abortedQueuedCount: 1,
+        abortedRunIds: ['run-queued-1'],
+      });
+      const sql = (mockQuery.mock.calls[0]?.[0] as string) ?? '';
+      const params = mockQuery.mock.calls[0]?.[1] as unknown[];
+      expect(sql).toContain('actor_id = $3');
+      expect(params).toEqual(['test-user-id', ['READY'], 'actor-42']);
+      expect(mockPublish).not.toHaveBeenCalled();
+    });
+
+    it('returns zero counts when no active runs exist (including body-less POST)', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/abort-all',
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body).data).toEqual({
+        abortedCount: 0,
+        abortedRunningCount: 0,
+        abortedQueuedCount: 0,
+        abortedRunIds: [],
+      });
+      expect(mockPublish).not.toHaveBeenCalled();
+    });
+
+    it('still succeeds when Redis run:abort publish fails (best-effort)', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [{ id: 'run-running-1', previous_status: 'RUNNING' }],
+      });
+      mockPublish.mockRejectedValueOnce(new Error('redis down'));
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/abort-all',
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body).data.abortedRunningCount).toBe(1);
+    });
+
+    it('rejects invalid statuses values', async () => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/actor-runs/abort-all',
+        payload: { statuses: ['SUCCEEDED'] },
+      });
+
+      expect(response.statusCode).toBe(500); // Zod parse throws → Fastify 500 without global error handler
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
   });
 
   describe('POST /v2/actor-runs/:runId/resurrect', () => {

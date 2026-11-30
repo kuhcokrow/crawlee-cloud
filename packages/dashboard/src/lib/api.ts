@@ -790,6 +790,28 @@ export async function abortRun(id: string): Promise<Run> {
   return res.data;
 }
 
+export interface AbortAllRunsOptions {
+  actorId?: string;
+  statuses?: Array<'READY' | 'RUNNING'>;
+}
+
+export interface AbortAllRunsResult {
+  abortedCount: number;
+  abortedRunningCount: number;
+  abortedQueuedCount: number;
+  abortedRunIds: string[];
+}
+
+export async function abortAllRuns(
+  options?: AbortAllRunsOptions
+): Promise<AbortAllRunsResult> {
+  const res = await fetchApi<{ data: AbortAllRunsResult }>('/v2/actor-runs/abort-all', {
+    method: 'POST',
+    body: JSON.stringify(options ?? {}),
+  });
+  return res.data;
+}
+
 /**
  * Rerun a terminal run as a NEW run (fresh id + storages, copied input,
  * options and per-run webhooks). Returns the new run — callers should

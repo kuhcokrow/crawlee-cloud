@@ -4,6 +4,7 @@ import { use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
+  Ban,
   Play,
   Trash2,
   Loader2,
@@ -27,7 +28,9 @@ import { CopyButton } from '@/components/ui/copy-button';
 import { prefixPath } from '@/lib/path-prefix';
 import { Badge, StatusChip } from '@/components/ui/badge';
 import {
+  abortAllRuns,
   abortBuild,
+  abortRun,
   createWebhook,
   deleteActor,
   deleteWebhook,
@@ -277,7 +280,16 @@ export default function ActorDetailPage({ params }: { params: Promise<{ name: st
             runWebhooks={runWebhooks}
           />
         )}
-        {tab === 'runs' && <RunsPanel runs={runs} />}
+        {tab === 'runs' && (
+          <RunsPanel
+            actor={actor}
+            runs={runs}
+            onRefreshRuns={async () => {
+              const refreshed = await getActorRuns(actor.id);
+              setRuns(refreshed);
+            }}
+          />
+        )}
       </div>
     </div>
   );
@@ -1376,7 +1388,83 @@ function WebhooksPanel({
 // RUNS
 // ===========================================================================
 
-function RunsPanel({ runs }: { runs: Run[] }) {
+function RunsPanel({
+  actor,
+  runs,
+  onRefreshRuns,
+}: {
+  actor: Actor;
+  runs: Run[];
+  onRefreshRuns: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [abortingAll, setAbortingAll] = useState(false);
+  const [abortingIds, setAbortingIds] = useState<Set<string>>(new Set());
+
+  const runningCount = runs.filter((r) => r.status === 'RUNNING').length;
+  const queuedCount = runs.filter((r) => r.status === 'READY').length;
+  const activeCount = runningCount + queuedCount;
+
+  async function handleAbortAll() {
+    if (abortingAll || activeCount === 0) return;
+    const parts = [
+      runningCount > 0 ? `${runningCount} running` : null,
+      queuedCount > 0 ? `${queuedCount} queued` : null,
+    ].filter(Boolean);
+    const ok = await confirm({
+      tone: 'danger',
+      title: `Abort all active runs for "${actor.title || actor.name}"?`,
+      description: `This will abort all running and queued runs for this actor (${parts.join(' and ')} shown). Running containers will receive SIGTERM; queued runs will be cancelled before starting.`,
+      confirmLabel: `abort active (${activeCount})`,
+    });
+    if (!ok) return;
+    setAbortingAll(true);
+    try {
+      const res = await abortAllRuns({ actorId: actor.id });
+      if (res.abortedCount === 0) {
+        toast.info('No active runs to abort');
+      } else {
+        toast.success(`Aborted ${res.abortedCount} run${res.abortedCount === 1 ? '' : 's'}`, {
+          description: `${res.abortedRunningCount} running, ${res.abortedQueuedCount} queued`,
+        });
+      }
+      await onRefreshRuns();
+    } catch (err) {
+      toast.error('Failed to abort runs', { description: (err as Error).message });
+    } finally {
+      setAbortingAll(false);
+    }
+  }
+
+  async function handleAbortOne(run: Run) {
+    if (abortingAll || abortingIds.has(run.id)) return;
+    const isQueued = run.status === 'READY';
+    const ok = await confirm({
+      tone: 'warn',
+      title: isQueued ? 'Cancel this queued run?' : 'Abort this run?',
+      description: isQueued
+        ? 'This queued run will be aborted before a runner picks it up.'
+        : 'The container will be sent SIGTERM and given a short grace period before being killed.',
+      confirmLabel: 'abort run',
+    });
+    if (!ok) return;
+    setAbortingIds((prev) => new Set(prev).add(run.id));
+    try {
+      await abortRun(run.id);
+      toast.success('Run aborted');
+      await onRefreshRuns();
+    } catch (err) {
+      toast.error('Failed to abort run', { description: (err as Error).message });
+    } finally {
+      setAbortingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(run.id);
+        return next;
+      });
+    }
+  }
+
   if (runs.length === 0) {
     return (
       <div className="panel grid-bg p-12 text-center">
@@ -1388,6 +1476,26 @@ function RunsPanel({ runs }: { runs: Run[] }) {
   }
   return (
     <section className="panel">
+      {activeCount > 0 && (
+        <div className="flex items-center justify-between gap-4 px-5 py-3 border-b border-border bg-secondary/20">
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {runningCount} running · {queuedCount} queued
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleAbortAll()}
+            disabled={abortingAll}
+            className="h-7 px-2.5 inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider border border-fail/40 text-fail hover:bg-fail/10 rounded-sm disabled:opacity-50"
+          >
+            {abortingAll ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Ban className="h-3 w-3" />
+            )}
+            {abortingAll ? 'aborting...' : `abort all (${activeCount})`}
+          </button>
+        </div>
+      )}
       <table className="w-full text-[13px]">
         <thead>
           <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
@@ -1396,6 +1504,7 @@ function RunsPanel({ runs }: { runs: Run[] }) {
             <th className="px-5 py-2 font-normal">Duration</th>
             <th className="px-5 py-2 font-normal text-right">Items</th>
             <th className="px-5 py-2 font-normal text-right">Started</th>
+            <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
           </tr>
         </thead>
         <tbody>
@@ -1438,6 +1547,23 @@ function RunsPanel({ runs }: { runs: Run[] }) {
               </td>
               <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
                 {timeAgo(r.createdAt)}
+              </td>
+              <td className="px-2 py-3 text-center">
+                {(r.status === 'READY' || r.status === 'RUNNING') && (
+                  <button
+                    type="button"
+                    title={r.status === 'READY' ? 'Cancel queued run' : 'Abort running run'}
+                    disabled={abortingIds.has(r.id) || abortingAll}
+                    onClick={() => void handleAbortOne(r)}
+                    className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
+                  >
+                    {abortingIds.has(r.id) ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Ban className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
               </td>
             </tr>
           ))}
