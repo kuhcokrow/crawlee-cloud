@@ -1,11 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, Hammer, Plus, Webhook, Zap } from 'lucide-react';
+import { ArrowUpRight, BarChart3, Hammer, ListChecks, Plus, Webhook, Zap } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
-import type { Actor, Run, RunsHistogramBucket } from '@/lib/api';
-import { getActors, getDashboardStats, getRuns, getRunsHistogram } from '@/lib/api';
+import type { Actor, ActorAnalyticsItem, Run, RunsHistogramBucket } from '@/lib/api';
+import { getActorAnalytics, getActors, getDashboardStats, getRuns, getRunsHistogram } from '@/lib/api';
 import { FETCH_ALL_LIMIT } from '@/lib/constants';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/components/ui/toast';
@@ -44,6 +44,9 @@ export default function ConsolePage() {
     }));
   });
   const [loading, setLoading] = useState(true);
+  const [analyticsDays, setAnalyticsDays] = useState<1 | 7 | 30>(7);
+  const [actorAnalytics, setActorAnalytics] = useState<ActorAnalyticsItem[]>([]);
+  const [analyticsLoading, setAnalyticsLoading] = useState(true);
 
   useEffect(() => {
     let alive = true;
@@ -106,6 +109,27 @@ export default function ConsolePage() {
       clearInterval(id);
     };
   }, [toast]);
+
+  useEffect(() => {
+    let alive = true;
+    setAnalyticsLoading(true);
+    async function loadAnalytics() {
+      try {
+        const res = await getActorAnalytics(analyticsDays, 10);
+        if (alive) setActorAnalytics(res.items);
+      } catch (err) {
+        console.warn("actor analytics refresh failed", err);
+      } finally {
+        if (alive) setAnalyticsLoading(false);
+      }
+    }
+    void loadAnalytics();
+    const id = setInterval(() => void loadAnalytics(), 15_000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [analyticsDays]);
 
   /*
     Hourly histogram comes pre-bucketed from the server, so the client only
@@ -245,6 +269,7 @@ export default function ConsolePage() {
           <p className="eyebrow mb-4">QUICK · ACTIONS</p>
           <ul className="space-y-1.5">
             <QuickAction href="/actors/new" icon={Plus} label="New actor" hint="define & deploy" />
+            <QuickAction href="/tasks" icon={ListChecks} label="Actor tasks" hint="saved input presets" />
             <QuickAction href="/builds" icon={Hammer} label="Recent builds" hint="image · digest" />
             <QuickAction
               href="/webhooks"
@@ -261,6 +286,140 @@ export default function ConsolePage() {
           </ul>
         </section>
       </div>
+
+      {/* Per-Actor Analytics */}
+      <section className="panel">
+        <header className="flex flex-wrap items-end justify-between gap-4 px-5 py-4 border-b border-border">
+          <div>
+            <p className="eyebrow inline-flex items-center gap-1.5">
+              <BarChart3 className="h-3 w-3 text-signal" /> ANALYTICS · PER-ACTOR
+            </p>
+            <h2 className="text-base mt-1">Actor performance &amp; resource breakdown</h2>
+          </div>
+          <div className="flex items-center gap-1 font-mono text-[10px]">
+            {([1, 7, 30] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => setAnalyticsDays(d)}
+                className={cn(
+                  "px-2 py-1 rounded-sm border tracking-wider transition-colors",
+                  analyticsDays === d
+                    ? "border-signal/60 bg-signal/15 text-signal"
+                    : "border-border text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {d === 1 ? "24H" : `${d}D`}
+              </button>
+            ))}
+          </div>
+        </header>
+
+        {analyticsLoading && actorAnalytics.length === 0 ? (
+          <div className="p-10 text-center font-mono text-[11px] text-muted-foreground">
+            [ LOADING ANALYTICS… ]
+          </div>
+        ) : actorAnalytics.length === 0 ? (
+          <div className="grid-bg p-10 text-center">
+            <p className="font-mono text-[11px] tracking-wider text-muted-foreground">
+              [ NO RUNS IN LAST {analyticsDays === 1 ? "24H" : `${analyticsDays} DAYS`} ]
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
+                  <th className="px-5 py-2 font-normal">Actor</th>
+                  <th className="px-4 py-2 font-normal text-right">Runs</th>
+                  <th className="px-4 py-2 font-normal">Success rate</th>
+                  <th className="px-4 py-2 font-normal text-right">Avg duration</th>
+                  <th className="px-4 py-2 font-normal text-right">Peak RAM</th>
+                  <th className="px-4 py-2 font-normal text-right">Items</th>
+                  <th className="px-5 py-2 font-normal text-right">Est. Apify cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {actorAnalytics.map((item) => {
+                  const rate = item.successRatePct;
+                  const rateTone =
+                    rate === null
+                      ? "text-muted-foreground"
+                      : rate >= 90
+                        ? "text-ok"
+                        : rate >= 70
+                          ? "text-warn"
+                          : "text-fail";
+                  const barTone =
+                    rate === null
+                      ? "bg-muted-foreground/30"
+                      : rate >= 90
+                        ? "bg-ok"
+                        : rate >= 70
+                          ? "bg-warn"
+                          : "bg-fail";
+                  return (
+                    <tr
+                      key={item.actorId}
+                      className="border-b border-border/60 last:border-0 hover:bg-secondary/40 transition-colors"
+                    >
+                      <td className="px-5 py-3">
+                        {item.actorName ? (
+                          <AppLink
+                            href={`/actors/${item.actorName}`}
+                            className="text-foreground hover:text-signal font-medium"
+                          >
+                            {item.actorTitle || item.actorName}
+                          </AppLink>
+                        ) : (
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            {item.actorId.slice(0, 12)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[12px] tnum text-right whitespace-nowrap">
+                        <span className="text-foreground">{item.totalRuns}</span>
+                        {item.failedRuns > 0 && (
+                          <span className="ml-1.5 text-[10px] text-fail">
+                            ({item.failedRuns} fail)
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2 min-w-[110px]">
+                          <div className="w-16 h-1.5 bg-secondary rounded-full overflow-hidden">
+                            <div
+                              className={cn("h-full rounded-full", barTone)}
+                              style={{ width: `${rate !== null ? Math.max(2, Math.min(100, rate)) : 0}%` }}
+                            />
+                          </div>
+                          <span className={cn("font-mono text-[11px] tnum", rateTone)}>
+                            {rate !== null ? `${rate.toFixed(1)}%` : "—"}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                        {formatDurationSecs(item.avgDurationSecs)}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                        {item.maxPeakMemoryMb !== null
+                          ? `${item.avgPeakMemoryMb ?? item.maxPeakMemoryMb} / ${item.maxPeakMemoryMb} MB`
+                          : "—"}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-foreground tnum text-right whitespace-nowrap">
+                        {item.totalItems.toLocaleString()}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                        ${item.estimatedApifyCostUsd.toFixed(4)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {/* Recent runs table */}
       <section className="panel">
@@ -433,4 +592,14 @@ function timeAgo(iso: string): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
+}
+
+function formatDurationSecs(secs: number | null): string {
+  if (secs === null || !Number.isFinite(secs)) return "—";
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const m = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }

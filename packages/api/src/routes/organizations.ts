@@ -14,6 +14,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { authenticate } from '../auth/middleware.js';
+import { recordAuditLog } from '../lib/audit.js';
 import { pool } from '../db/index.js';
 import {
   createOrganization,
@@ -82,6 +83,7 @@ export const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
       ownerId: userId,
     });
 
+    void recordAuditLog(request, { action: 'team.create', resourceType: 'organization', resourceId: org.id, orgId: org.id, metadata: { name: org.name, slug: org.slug } });
     return reply.status(201).send({ data: org });
   });
 
@@ -158,6 +160,7 @@ export const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
+    void recordAuditLog(request, { action: 'team.delete', resourceType: 'organization', resourceId: id, orgId: null, metadata: { deletedOrgId: id } });
     await deleteOrganization(id);
     return reply.send({ data: { success: true } });
   });
@@ -192,6 +195,7 @@ export const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
 
     await addOrganizationMember(id, targetUser.id, body.role as OrgRole);
     const members = await getOrganizationMembers(id);
+    void recordAuditLog(request, { action: 'team.member_add', resourceType: 'member', resourceId: targetUser.id, orgId: id, metadata: { email: targetUser.email, role: body.role } });
 
     return reply.status(201).send({
       data: {
@@ -236,6 +240,7 @@ export const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     await updateMemberRole(id, memberUserId, body.role as OrgRole);
+    void recordAuditLog(request, { action: 'team.member_role_update', resourceType: 'member', resourceId: memberUserId, orgId: id, metadata: { role: body.role } });
     return reply.send({ data: { success: true, role: body.role } });
   });
 
@@ -265,6 +270,7 @@ export const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     await removeMember(id, memberUserId);
+    void recordAuditLog(request, { action: 'team.member_remove', resourceType: 'member', resourceId: memberUserId, orgId: id });
     return reply.send({ data: { success: true } });
   });
 

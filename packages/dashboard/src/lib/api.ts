@@ -1566,3 +1566,209 @@ export async function transferResourcesToOrg(
   });
   return res.data;
 }
+
+// ---------------------------------------------------------------------------
+// Live Log Streaming (WebSocket)
+// ---------------------------------------------------------------------------
+
+/**
+ * Convert the resolved HTTP API base URL to a WebSocket base URL (ws:// or wss://).
+ */
+export function getWsUrl(): string {
+  const api = getApiUrl();
+  if (api.startsWith("https://")) return "wss://" + api.slice("https://".length);
+  if (api.startsWith("http://")) return "ws://" + api.slice("http://".length);
+  if (typeof window !== "undefined") {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const prefix = api.startsWith("/") ? api : "/" + api;
+    return `${proto}//${window.location.host}${prefix}`;
+  }
+  return api;
+}
+
+/**
+ * Build an authenticated WebSocket URL for live log streaming on a run.
+ * Uses the existing ?token= query param supported by the API auth middleware
+ * because browsers cannot set custom Authorization headers on WebSocket upgrades.
+ */
+export function getLogStreamUrl(runId: string): string | null {
+  const token = getToken();
+  if (!token) return null;
+  const qs = new URLSearchParams({ token });
+  return `${getWsUrl()}/v2/actor-runs/${encodeURIComponent(runId)}/logs/stream?${qs.toString()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Per-Actor Analytics
+// ---------------------------------------------------------------------------
+
+export interface ActorAnalyticsItem {
+  actorId: string;
+  actorName: string | null;
+  actorTitle: string | null;
+  totalRuns: number;
+  succeededRuns: number;
+  failedRuns: number;
+  abortedRuns: number;
+  activeRuns: number;
+  successRatePct: number | null;
+  avgDurationSecs: number | null;
+  avgPeakMemoryMb: number | null;
+  maxPeakMemoryMb: number | null;
+  totalItems: number;
+  estimatedApifyCostUsd: number;
+  lastRunAt: string;
+}
+
+export interface ActorAnalyticsResponse {
+  days: number;
+  items: ActorAnalyticsItem[];
+}
+
+export async function getActorAnalytics(
+  days = 7,
+  limit = 10
+): Promise<ActorAnalyticsResponse> {
+  const qs = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+  });
+  const res = await fetchApi<{ data: ActorAnalyticsResponse }>(
+    `/v2/actor-runs/actor-analytics?${qs.toString()}`
+  );
+  return res.data;
+}
+
+// ---------------------------------------------------------------------------
+// Actor Tasks (Saved Input & Config Presets)
+// ---------------------------------------------------------------------------
+
+export interface ActorTaskOptions {
+  build?: string;
+  timeoutSecs?: number;
+  memoryMbytes?: number;
+}
+
+export interface ActorTask {
+  id: string;
+  userId: string | null;
+  orgId: string | null;
+  actId: string;
+  actorName: string | null;
+  actorTitle: string | null;
+  name: string;
+  title: string | null;
+  description: string | null;
+  input: unknown;
+  options: ActorTaskOptions;
+  createdAt: string;
+  modifiedAt: string;
+}
+
+export interface ListTasksParams extends PageParams {
+  actorId?: string;
+}
+
+export interface CreateTaskPayload {
+  actId: string;
+  name: string;
+  title?: string;
+  description?: string;
+  input?: unknown;
+  options?: ActorTaskOptions;
+}
+
+export interface UpdateTaskPayload {
+  name?: string;
+  title?: string | null;
+  description?: string | null;
+  input?: unknown;
+  options?: ActorTaskOptions;
+}
+
+export async function listTasks(params?: ListTasksParams): Promise<Page<ActorTask>> {
+  const qs = new URLSearchParams();
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.q) qs.set("q", params.q);
+  if (params?.actorId) qs.set("actorId", params.actorId);
+  const s = qs.toString();
+  const res = await fetchApi<{ data: Page<ActorTask> }>(`/v2/actor-tasks${s ? `?${s}` : ""}`);
+  return res.data;
+}
+
+export async function getTask(id: string): Promise<ActorTask> {
+  const res = await fetchApi<{ data: ActorTask }>(`/v2/actor-tasks/${encodeURIComponent(id)}`);
+  return res.data;
+}
+
+export async function createTask(payload: CreateTaskPayload): Promise<ActorTask> {
+  const res = await fetchApi<{ data: ActorTask }>("/v2/actor-tasks", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return res.data;
+}
+
+export async function updateTask(id: string, payload: UpdateTaskPayload): Promise<ActorTask> {
+  const res = await fetchApi<{ data: ActorTask }>(`/v2/actor-tasks/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  return res.data;
+}
+
+export async function deleteTask(id: string): Promise<void> {
+  await fetchApi(`/v2/actor-tasks/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function runTask(
+  id: string,
+  override?: { input?: unknown; timeout?: number; memory?: number; build?: string }
+): Promise<Run> {
+  const res = await fetchApi<{ data: Run }>(`/v2/actor-tasks/${encodeURIComponent(id)}/runs`, {
+    method: "POST",
+    body: JSON.stringify(override || {}),
+  });
+  return res.data;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Audit Logs
+// ---------------------------------------------------------------------------
+
+export interface AuditLogEntry {
+  id: string;
+  userId: string | null;
+  userEmail: string | null;
+  orgId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  metadata: Record<string, unknown> | null;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+export interface ListAuditLogsParams extends PageParams {
+  action?: string;
+  resourceType?: string;
+}
+
+export async function listAuditLogs(
+  params?: ListAuditLogsParams
+): Promise<Page<AuditLogEntry>> {
+  const qs = new URLSearchParams();
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.q) qs.set("q", params.q);
+  if (params?.action) qs.set("action", params.action);
+  if (params?.resourceType) qs.set("resourceType", params.resourceType);
+  const s = qs.toString();
+  const res = await fetchApi<{ data: Page<AuditLogEntry> }>(
+    `/v2/audit-logs${s ? `?${s}` : ""}`
+  );
+  return res.data;
+}

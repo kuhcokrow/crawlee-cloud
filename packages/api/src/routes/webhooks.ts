@@ -15,6 +15,7 @@ import {
   buildWorkspaceWhere,
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
+import { recordAuditLog } from '../lib/audit.js';
 
 /**
  * Redaction + length cap for the rendered webhook body before persisting
@@ -367,6 +368,7 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         return { error: { type: 'record-not-found', message: 'Webhook not found' } };
       }
 
+      void recordAuditLog(request, { action: 'webhook.delete', resourceType: 'webhook', resourceId: webhookId });
       reply.status(204);
     }
   );

@@ -6,7 +6,7 @@
 
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 
 interface LogEntry {
   timestamp: string;
@@ -53,7 +53,7 @@ export const logsCommand = new Command('logs')
     try {
       // Get run info
       const runResponse = await fetch(`${config.apiBaseUrl}/v2/actor-runs/${runId}`, {
-        headers: { Authorization: `Bearer ${config.token}` },
+        headers: buildAuthHeaders(config),
       });
 
       if (!runResponse.ok) {
@@ -77,7 +77,7 @@ export const logsCommand = new Command('logs')
       const fetchLogs = async (offset = 0): Promise<LogEntry[]> => {
         const logsResponse = await fetch(
           `${config.apiBaseUrl}/v2/actor-runs/${runId}/logs?limit=${options.limit}&offset=${String(offset)}`,
-          { headers: { Authorization: `Bearer ${config.token}` } }
+          { headers: buildAuthHeaders(config) }
         );
 
         if (!logsResponse.ok) {
@@ -123,7 +123,7 @@ export const logsCommand = new Command('logs')
 
           // Check run status
           const statusResponse = await fetch(`${config.apiBaseUrl}/v2/actor-runs/${runId}`, {
-            headers: { Authorization: `Bearer ${config.token}` },
+            headers: buildAuthHeaders(config),
           });
           const statusResult = (await statusResponse.json()) as { data: { status: string } };
 

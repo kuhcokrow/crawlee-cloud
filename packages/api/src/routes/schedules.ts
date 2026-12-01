@@ -15,6 +15,7 @@ import {
   buildWorkspaceWhere,
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
+import { recordAuditLog } from '../lib/audit.js';
 
 interface ScheduleRow {
   id: string;
@@ -97,6 +98,7 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
       ]
     );
 
+    void recordAuditLog(request, { action: 'schedule.create', resourceType: 'schedule', resourceId: id, orgId: targetOrgId, metadata: { name: data.name, actorId, cronExpression: data.cronExpression } });
     reply.status(201);
     return { data: formatSchedule(result.rows[0]!) };
   });
@@ -306,6 +308,7 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
         return { error: { type: 'record-not-found', message: 'Schedule not found' } };
       }
 
+      void recordAuditLog(request, { action: 'schedule.delete', resourceType: 'schedule', resourceId: scheduleId });
       reply.status(204);
     }
   );

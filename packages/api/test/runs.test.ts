@@ -436,6 +436,88 @@ describe('Actor Runs Routes', () => {
     });
   });
 
+  describe('GET /v2/actor-runs/actor-analytics', () => {
+    it('aggregates per-actor success rate, duration, RAM, items, and estimated cost', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          {
+            actor_id: 'actor-1',
+            actor_name: 'price-scraper',
+            actor_title: 'Price Scraper',
+            total_runs: '10',
+            succeeded_runs: '8',
+            failed_runs: '2',
+            aborted_runs: '0',
+            active_runs: '0',
+            avg_duration_secs: '45.67',
+            avg_peak_memory_mb: '512.4',
+            max_peak_memory_mb: '768',
+            total_items: '12500',
+            total_compute_units: '2.5',
+            last_run_at: new Date('2026-12-01T00:00:00Z'),
+          },
+        ],
+      });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs/actor-analytics?days=14&limit=5',
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body);
+      expect(body.data.days).toBe(14);
+      expect(body.data.items).toHaveLength(1);
+      expect(body.data.items[0]).toMatchObject({
+        actorId: 'actor-1',
+        actorName: 'price-scraper',
+        totalRuns: 10,
+        succeededRuns: 8,
+        failedRuns: 2,
+        successRatePct: 80,
+        avgDurationSecs: 45.7,
+        avgPeakMemoryMb: 512,
+        maxPeakMemoryMb: 768,
+        totalItems: 12500,
+        estimatedApifyCostUsd: 1, // 2.5 CU * $0.40
+      });
+      expect(mockQuery.mock.calls[0]?.[1]).toEqual(['test-user-id', 14, 5]);
+    });
+
+    it('returns null successRatePct when an actor only has aborted or active runs', async () => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          {
+            actor_id: 'actor-2',
+            actor_name: 'beta',
+            actor_title: null,
+            total_runs: '2',
+            succeeded_runs: '0',
+            failed_runs: '0',
+            aborted_runs: '1',
+            active_runs: '1',
+            avg_duration_secs: null,
+            avg_peak_memory_mb: null,
+            max_peak_memory_mb: null,
+            total_items: '0',
+            total_compute_units: '0',
+            last_run_at: new Date('2026-12-01T00:00:00Z'),
+          },
+        ],
+      });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/actor-runs/actor-analytics',
+      });
+
+      expect(response.statusCode).toBe(200);
+      const item = JSON.parse(response.body).data.items[0];
+      expect(item.successRatePct).toBeNull();
+      expect(item.avgDurationSecs).toBeNull();
+    });
+  });
+
   describe('POST /v2/actor-runs/abort-all', () => {
     it('aborts both RUNNING and READY runs and publishes run:abort only for RUNNING runs', async () => {
       mockQuery.mockResolvedValueOnce({

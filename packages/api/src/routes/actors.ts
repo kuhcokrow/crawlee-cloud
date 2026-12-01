@@ -21,6 +21,7 @@ import {
   buildWorkspaceWhere,
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
+import { recordAuditLog } from '../lib/audit.js';
 
 interface ActorRow {
   id: string;
@@ -466,6 +467,14 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       await notifyActorImageUpdated(effectiveRunOptions, (m) => fastify.log.warn(m));
     }
 
+    void recordAuditLog(request, {
+      action: 'actor.update',
+      resourceType: 'actor',
+      resourceId: result.rows[0].id,
+      orgId: result.rows[0].org_id,
+      metadata: { name: result.rows[0].name },
+    });
+
     return { data: formatActor(result.rows[0]) };
   });
 
@@ -566,6 +575,12 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       const delActorParams: unknown[] = [targetActorId];
       const delActorAccess = buildResourceAccessWhere(request.user!.id, isAdmin, delActorParams);
       await query(`DELETE FROM actors WHERE id = $1 AND ${delActorAccess}`, delActorParams);
+      void recordAuditLog(request, {
+        action: 'actor.delete',
+        resourceType: 'actor',
+        resourceId: targetActorId,
+        metadata: { force },
+      });
       reply.status(204);
     } catch (err) {
       if ((err as { code?: string }).code === '23503') {

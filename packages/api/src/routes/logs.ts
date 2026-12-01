@@ -184,9 +184,111 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get<{ Params: { runId: string } }>('/actor-runs/:runId/logs/raw', rawLogHandler);
   fastify.get<{ Params: { runId: string } }>('/actor-runs/:runId/log', rawLogHandler);
 
-  // TODO: WebSocket streaming route requires @fastify/websocket plugin registration
-  // Uncomment and configure when websocket support is needed
-  // fastify.get('/actor-runs/:runId/logs/stream', { websocket: true }, ...)
+  /**
+   * GET /v2/actor-runs/:runId/logs/stream - WebSocket streaming for real-time run logs.
+   *
+   * On connect: sends an initial `{ type: "snapshot", items, total }` payload with
+   * the trailing 500 log lines from Redis, then forwards every live pub/sub message
+   * on `logs:<runId>` as `{ type: "log", entry }`.
+   */
+  fastify.get<{ Params: { runId: string } }>(
+    '/actor-runs/:runId/logs/stream',
+    { websocket: true },
+    async (socket, request) => {
+      const { runId } = request.params;
+      const isAdmin = request.user?.role === 'admin';
+
+      if (!(await verifyRunAccess(runId, request.user!.id, isAdmin))) {
+        socket.send(JSON.stringify({ type: 'error', error: 'Run not found or access denied' }));
+        socket.close();
+        return;
+      }
+
+      const key = `logs:${runId}`;
+      const sub = redis.duplicate();
+      let cleanedUp = false;
+
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        sub.unsubscribe(key).catch(() => {});
+        sub.quit().catch(() => {});
+      };
+
+      sub.on('error', (err) => {
+        request.log.warn({ err, runId }, 'Redis log stream subscriber error');
+      });
+
+      socket.on('close', cleanup);
+      socket.on('error', cleanup);
+
+      // Subscribe BEFORE reading the initial snapshot so lines emitted during
+      // handshake are buffered rather than lost.
+      const pendingLive: string[] = [];
+      let snapshotSent = false;
+
+      const sendLogLine = (raw: string) => {
+        try {
+          const entry = JSON.parse(raw) as { timestamp: string; level: string; message: string };
+          socket.send(JSON.stringify({ type: 'log', entry }));
+        } catch {
+          try {
+            socket.send(
+              JSON.stringify({
+                type: 'log',
+                entry: { timestamp: new Date().toISOString(), level: 'INFO', message: raw },
+              })
+            );
+          } catch {
+            cleanup();
+          }
+        }
+      };
+
+      sub.on('message', (channel: string, message: string) => {
+        if (channel !== key || cleanedUp) return;
+        if (!snapshotSent) {
+          pendingLive.push(message);
+          return;
+        }
+        sendLogLine(message);
+      });
+
+      try {
+        await sub.subscribe(key);
+        const [total, rawItems] = await Promise.all([
+          redis.llen(key),
+          redis.lrange(key, -500, -1),
+        ]);
+        const items = rawItems.map((raw) => {
+          try {
+            return JSON.parse(raw) as { timestamp: string; level: string; message: string };
+          } catch {
+            return { timestamp: new Date().toISOString(), level: 'INFO', message: raw };
+          }
+        });
+
+        if (!cleanedUp) {
+          socket.send(JSON.stringify({ type: 'snapshot', items, total }));
+          snapshotSent = true;
+          // Flush any live messages received while snapshot was loading (dedup against tail).
+          const tailRawSet = new Set(rawItems.slice(-20));
+          for (const msg of pendingLive) {
+            if (!tailRawSet.has(msg)) sendLogLine(msg);
+          }
+          pendingLive.length = 0;
+        }
+      } catch (err) {
+        request.log.warn({ err, runId }, 'Failed to initialize WebSocket log stream');
+        cleanup();
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  );
 };
 
 /**

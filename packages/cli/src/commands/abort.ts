@@ -9,7 +9,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import inquirer from 'inquirer';
 import ora from 'ora';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 
 interface AbortOptions {
   all?: boolean;
@@ -68,12 +68,7 @@ export const abortCommand = new Command('abort')
       process.exit(1);
     }
 
-    const baseHeaders: Record<string, string> = {
-      Authorization: `Bearer ${config.token}`,
-    };
-    if (options.org) {
-      baseHeaders['x-org-id'] = options.org;
-    }
+    const baseHeaders = buildAuthHeaders(config, options.org);
 
     if (options.all === true) {
       let statuses: Array<'READY' | 'RUNNING'>;

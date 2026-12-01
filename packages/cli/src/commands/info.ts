@@ -75,6 +75,7 @@ export const infoCommand = new Command('info')
           {
             profile,
             apiBaseUrl: config.apiBaseUrl,
+            orgId: config.orgId ?? null,
             tokenPreview,
             serverReachable,
             serverVersion,
@@ -103,6 +104,7 @@ export const infoCommand = new Command('info')
     console.log();
     console.log(row('Profile:', chalk.green(profile) + chalk.dim(' (active)')));
     console.log(row('API:', config.apiBaseUrl));
+    console.log(row('Workspace:', config.orgId ? chalk.cyan(config.orgId) : chalk.dim('personal')));
     console.log(
       row(
         'Server:',

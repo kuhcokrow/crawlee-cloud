@@ -23,6 +23,8 @@ import { scalerRoutes } from './routes/scaler.js';
 import { systemRoutes } from './routes/system.js';
 import { settingsRoutes } from './routes/settings.js';
 import { organizationsRoutes } from './routes/organizations.js';
+import { tasksRoutes } from './routes/tasks.js';
+import { auditLogsRoutes } from './routes/audit-logs.js';
 import { requireAdmin } from './auth/middleware.js';
 import { setupAdminUserGated } from './setup-gated.js';
 import { initScheduler } from './scheduler.js';
@@ -57,7 +59,7 @@ await app.register(cors, {
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-org-id'],
 });
 
 // Enable compression/decompression (handles gzip request bodies from SDK)
@@ -154,6 +156,8 @@ await app.register(scalerRoutes, { prefix: '/v2' });
 await app.register(systemRoutes, { prefix: '/v2' });
 await app.register(settingsRoutes, { prefix: '/v2' });
 await app.register(organizationsRoutes, { prefix: '/v2' });
+await app.register(tasksRoutes, { prefix: '/v2' });
+await app.register(auditLogsRoutes, { prefix: '/v2' });
 
 // Health check routes (liveness + readiness)
 registerHealthRoutes(app);

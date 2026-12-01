@@ -18,7 +18,7 @@ import ora from 'ora';
 import path from 'path';
 import fs from 'fs-extra';
 import { spawn } from 'child_process';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 import { maybeShowFeedbackNote } from '../utils/feedback.js';
 
 interface ActorJson {
@@ -229,7 +229,7 @@ export const pushCommand = new Command('push')
       let existingPriority = false;
       const lookupRes = await fetch(
         `${config.apiBaseUrl}/v2/acts/${encodeURIComponent(actorName)}`,
-        { headers: { Authorization: `Bearer ${config.token}` } }
+        { headers: buildAuthHeaders(config) }
       );
       if (lookupRes.ok) {
         const lookupData = (await lookupRes.json()) as {
@@ -309,7 +309,7 @@ export const pushCommand = new Command('push')
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${config.token}`,
+            ...buildAuthHeaders(config),
           },
           body: JSON.stringify(actorPayload),
         });
@@ -326,7 +326,7 @@ export const pushCommand = new Command('push')
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${config.token}`,
+            ...buildAuthHeaders(config),
           },
           body: JSON.stringify(actorPayload),
         });

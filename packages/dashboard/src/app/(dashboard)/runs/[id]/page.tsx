@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState, Suspense } from 'react';
+import { useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
+  AlertTriangle,
   ArrowLeft,
   Ban,
   Boxes,
@@ -12,8 +13,10 @@ import {
   ListOrdered,
   Loader2,
   RotateCcw,
+  Search,
   Terminal,
   Webhook as WebhookIcon,
+  X,
 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { CostAnalysisCard } from '@/components/cost-analysis-card';
@@ -28,6 +31,7 @@ import {
   getRun,
   getRunDatasetItems,
   getRunInput,
+  getLogStreamUrl,
   getRunLogs,
   getWebhookDeliveries,
   getWebhooks,
@@ -86,39 +90,46 @@ function RunDetail() {
     {}
   );
 
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsConnectedRef = useRef(false);
+  const [logLevelFilter, setLogLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>('ALL');
+  const [logSearch, setLogSearch] = useState('');
+
   const logsEndRef = useRef<HTMLDivElement>(null);
+  const firstErrorRef = useRef<HTMLDivElement>(null);
 
   /*
     Polling — single self-scheduling chain that:
     - reschedules itself only while status is non-terminal
     - cancels cleanly on unmount (timer ref + alive flag)
-    - never stacks intervals, so re-renders don't spawn duplicate fetches
+    - skips redundant HTTP log polling while the live WebSocket stream is connected,
+      and automatically falls back to HTTP log polling if WS drops or run finishes
   */
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let initialLoaded = false;
 
     async function tick() {
       try {
-        // tail=true returns the LAST `limit` lines — what operators triaging
-        // a failed run need. The API exposes total separately so we can
-        // surface "showing 500 of 23,481" honestly. For the full log,
-        // operators click "View raw" → streaming download endpoint.
-        const [r, l] = await Promise.all([
-          getRun(id),
-          getRunLogs(id, { limit: LOG_TAIL_LIMIT, tail: true }).catch((err) => {
-            console.warn('Failed to load run logs', err);
-            return { items: [], total: 0, offset: 0, limit: LOG_TAIL_LIMIT, count: 0 };
-          }),
-        ]);
+        const r = await getRun(id);
         if (!alive) return;
         setRun(r);
-        setLogs(l.items || []);
-        setLogTotal(l.total ?? l.items.length);
+
+        const shouldFetchLogs = !initialLoaded || !wsConnectedRef.current || TERMINAL.has(r.status);
+        if (shouldFetchLogs) {
+          const l = await getRunLogs(id, { limit: LOG_TAIL_LIMIT, tail: true }).catch((err) => {
+            console.warn('Failed to load run logs', err);
+            return { items: [], total: 0, offset: 0, limit: LOG_TAIL_LIMIT, count: 0 };
+          });
+          if (!alive) return;
+          setLogs(l.items || []);
+          setLogTotal(l.total ?? l.items.length);
+          initialLoaded = true;
+        }
+
         setLoading(false);
         if (alive && !TERMINAL.has(r.status)) {
-          // tick() returns a Promise — wrap in a void-returning callback
-          // because setTimeout expects () => void.
           timer = setTimeout(() => {
             void tick();
           }, 2000);
@@ -136,21 +147,83 @@ function RunDetail() {
     };
   }, [id]);
 
-  // Reset run-scoped lazy state when navigating to a different run. The
-  // App Router keeps this component mounted across /runs/A -> /runs/B (only
-  // the param changes), so without this the "already fetched" guards below
-  // (input !== undefined, dataset !== null, runWebhooks !== null) would pin
-  // the PREVIOUS run's data on screen forever. Keyed on the route param so
-  // the reset lands at navigation time, not after the new run's fetch.
-  // `actor` is intentionally NOT reset: it's actor-scoped, not run-scoped —
-  // the [actId] effect below refetches it iff the new run targets a
-  // different actor, and nulling it here would orphan it when actId is
-  // unchanged (same-actor navigation, e.g. retry links).
+  // Real-time WebSocket log streaming while the run is active.
+  // Automatically falls back to the 2s HTTP poll above if WS fails or closes.
+  const isRunLive = run ? !TERMINAL.has(run.status) : false;
+  useEffect(() => {
+    if (!isRunLive) {
+      wsConnectedRef.current = false;
+      setWsConnected(false);
+      return;
+    }
+
+    const wsUrl = getLogStreamUrl(id);
+    if (!wsUrl || typeof WebSocket === 'undefined') return;
+
+    let closed = false;
+    let socket: WebSocket | null = null;
+
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch {
+      return;
+    }
+
+    socket.onopen = () => {
+      if (closed) return;
+      wsConnectedRef.current = true;
+      setWsConnected(true);
+    };
+
+    socket.onmessage = (event) => {
+      if (closed) return;
+      try {
+        const payload = JSON.parse(String(event.data)) as
+          | { type: 'snapshot'; items: { timestamp: string; level: string; message: string }[]; total: number }
+          | { type: 'log'; entry: { timestamp: string; level: string; message: string } };
+        if (payload.type === 'snapshot' && Array.isArray(payload.items)) {
+          setLogs(payload.items.slice(-1000));
+          setLogTotal(typeof payload.total === 'number' ? payload.total : payload.items.length);
+        } else if (payload.type === 'log' && payload.entry) {
+          setLogs((prev) => {
+            const next = [...prev, payload.entry];
+            return next.length > 1000 ? next.slice(-1000) : next;
+          });
+          setLogTotal((prev) => prev + 1);
+        }
+      } catch {
+        // Ignore malformed frames
+      }
+    };
+
+    socket.onerror = () => {
+      wsConnectedRef.current = false;
+      if (!closed) setWsConnected(false);
+    };
+
+    socket.onclose = () => {
+      wsConnectedRef.current = false;
+      if (!closed) setWsConnected(false);
+    };
+
+    return () => {
+      closed = true;
+      wsConnectedRef.current = false;
+      setWsConnected(false);
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        socket.close();
+      }
+    };
+  }, [id, isRunLive]);
+
+  // Reset run-scoped lazy state when navigating to a different run.
   useEffect(() => {
     setInput(undefined);
     setDataset(null);
     setRunWebhooks(null);
     setDeliveriesByWebhook({});
+    setLogLevelFilter('ALL');
+    setLogSearch('');
   }, [id]);
 
   // Resolve the actor lazily once we know which one this run targeted.
@@ -229,12 +302,55 @@ function RunDetail() {
     }
   }, [tab, id, input, inputLoading, dataset, datasetLoading, runWebhooks, deliveriesByWebhook]);
 
-  // Auto-scroll log tail
+  // Precompute per-level log counts and filtered lines
+  const logCounts = useMemo(() => {
+    const counts = { ALL: logs.length, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
+    for (const l of logs) {
+      const lvl = (l.level || '').toUpperCase();
+      if (lvl === 'ERROR' || lvl === 'FATAL') counts.ERROR += 1;
+      else if (lvl === 'WARN' || lvl === 'WARNING') counts.WARN += 1;
+      else if (lvl === 'DEBUG') counts.DEBUG += 1;
+      else counts.INFO += 1;
+    }
+    return counts;
+  }, [logs]);
+
+  const filteredLogs = useMemo(() => {
+    const needle = logSearch.trim().toLowerCase();
+    return logs.filter((l) => {
+      const lvl = (l.level || '').toUpperCase();
+      if (logLevelFilter === 'ERROR' && lvl !== 'ERROR' && lvl !== 'FATAL') return false;
+      if (logLevelFilter === 'WARN' && lvl !== 'WARN' && lvl !== 'WARNING') return false;
+      if (logLevelFilter === 'INFO' && lvl !== 'INFO') return false;
+      if (logLevelFilter === 'DEBUG' && lvl !== 'DEBUG') return false;
+      if (needle && !l.message.toLowerCase().includes(needle) && !lvl.toLowerCase().includes(needle)) {
+        return false;
+      }
+      return true;
+    });
+  }, [logs, logLevelFilter, logSearch]);
+
+  const firstErrorIndex = useMemo(
+    () =>
+      filteredLogs.findIndex((l) => {
+        const lvl = (l.level || '').toUpperCase();
+        return lvl === 'ERROR' || lvl === 'FATAL';
+      }),
+    [filteredLogs]
+  );
+
+  // Auto-scroll log tail when live and not actively filtering/searching
   useEffect(() => {
-    if (tab === 'logs' && run && !TERMINAL.has(run.status)) {
+    if (
+      tab === 'logs' &&
+      run &&
+      !TERMINAL.has(run.status) &&
+      logLevelFilter === 'ALL' &&
+      logSearch.trim() === ''
+    ) {
       logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logs, tab, run]);
+  }, [logs, tab, run, logLevelFilter, logSearch]);
 
   async function handleAbort() {
     const isQueued = run?.status === 'READY';
@@ -491,71 +607,205 @@ function RunDetail() {
 
           <div className="flex-1 overflow-hidden relative">
             {tab === 'logs' && (
-              <div className="absolute inset-0 overflow-auto p-4 font-mono text-[11px] bg-background/60">
-                {/*
-                  Tail viewport header: shows what fraction of the full log is
-                  currently rendered, plus a "view raw" link that opens the
-                  streaming download endpoint in a new tab — same pattern as
-                  Apify. Avoids ever rendering 50K+ lines in the DOM.
-                */}
-                {logTotal > 0 && (
-                  <div className="flex items-center justify-between mb-2 pb-2 border-b border-border/40 text-[10px] tracking-wider text-muted-foreground">
-                    <span>
-                      {logs.length < logTotal
-                        ? `showing last ${logs.length.toLocaleString()} of ${logTotal.toLocaleString()} lines`
-                        : `${logTotal.toLocaleString()} lines`}
-                    </span>
+              <div className="absolute inset-0 flex flex-col bg-background/60">
+                {/* Log toolbar: level filter pills, search input, jump-to-first-error, live indicator & raw link */}
+                <div className="px-3 py-2 border-b border-border/60 bg-secondary/30 flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                  <div className="flex items-center gap-1">
+                    {(['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG'] as const).map((lvl) => {
+                      const active = logLevelFilter === lvl;
+                      const count = logCounts[lvl];
+                      return (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() => setLogLevelFilter(lvl)}
+                          className={cn(
+                            'px-1.5 py-0.5 rounded-sm border transition-colors inline-flex items-center gap-1 tracking-wider',
+                            active
+                              ? lvl === 'ERROR'
+                                ? 'border-fail/60 bg-fail/15 text-fail'
+                                : lvl === 'WARN'
+                                  ? 'border-warn/60 bg-warn/15 text-warn'
+                                  : 'border-signal/60 bg-signal/15 text-signal'
+                              : 'border-border/70 text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          <span>{lvl}</span>
+                          {count > 0 && (
+                            <span
+                              className={cn(
+                                'tnum text-[9px]',
+                                lvl === 'ERROR' && !active && 'text-fail',
+                                lvl === 'WARN' && !active && 'text-warn'
+                              )}
+                            >
+                              {count}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="relative flex-1 min-w-[140px] max-w-[260px]">
+                    <Search className="h-3 w-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={logSearch}
+                      onChange={(e) => setLogSearch(e.target.value)}
+                      placeholder="Filter logs..."
+                      aria-label="Filter logs"
+                      className="w-full h-6 pl-6 pr-6 bg-background border border-border rounded-sm text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:border-signal/60"
+                    />
+                    {logSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setLogSearch('')}
+                        aria-label="Clear log search"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {logCounts.ERROR > 0 && (
                     <button
                       type="button"
                       onClick={() => {
-                        void openInTabAsBlob(
-                          `/v2/actor-runs/${id}/logs/raw`,
-                          'text/plain; charset=utf-8'
-                        ).catch((err) =>
-                          toast.error('Could not open raw log', {
-                            description: (err as Error).message,
-                          })
-                        );
+                        if (logLevelFilter !== 'ALL' && logLevelFilter !== 'ERROR') {
+                          setLogLevelFilter('ALL');
+                          setTimeout(() => {
+                            firstErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }, 50);
+                        } else {
+                          firstErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
                       }}
-                      className="inline-flex items-center gap-1 hover:text-signal"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-fail/50 text-fail hover:bg-fail/10 tracking-wider uppercase"
+                      title="Scroll to the first error line in the log"
                     >
-                      view raw ↗
+                      <AlertTriangle className="h-3 w-3" /> first error
                     </button>
-                  </div>
-                )}
-                {logs.length === 0 ? (
-                  <div className="h-full grid place-items-center text-muted-foreground/60">
-                    [ NO LOG OUTPUT ]
-                  </div>
-                ) : (
-                  <div className="space-y-0.5">
-                    {logs.map((log, i) => (
-                      <div
-                        key={i}
-                        className="flex gap-3 hover:bg-secondary/40 px-1 py-0.5 rounded-sm"
+                  )}
+
+                  <div className="ml-auto flex items-center gap-3 text-muted-foreground tracking-wider">
+                    {isLive && (
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-sm border text-[9px] uppercase',
+                          wsConnected
+                            ? 'border-ok/40 text-ok bg-ok/10'
+                            : 'border-border text-muted-foreground'
+                        )}
+                        title={wsConnected ? 'Streaming live over WebSocket' : 'Falling back to HTTP polling'}
                       >
-                        <span className="text-muted-foreground/60 shrink-0 w-[80px] tnum">
-                          {new Date(log.timestamp).toISOString().split('T')[1].slice(0, 8)}
-                        </span>
                         <span
                           className={cn(
-                            'shrink-0 w-[52px] tracking-wider',
-                            log.level === 'INFO' && 'text-info',
-                            log.level === 'WARN' && 'text-warn',
-                            log.level === 'ERROR' && 'text-fail',
-                            log.level === 'DEBUG' && 'text-muted-foreground'
+                            'h-1.5 w-1.5 rounded-full',
+                            wsConnected ? 'bg-ok animate-pulse' : 'bg-muted-foreground'
                           )}
-                        >
-                          {log.level}
-                        </span>
-                        <span className="text-foreground whitespace-pre-wrap break-all">
-                          {log.message}
-                        </span>
-                      </div>
-                    ))}
-                    <div ref={logsEndRef} />
+                        />
+                        {wsConnected ? 'WS LIVE' : 'POLLING'}
+                      </span>
+                    )}
+                    {logTotal > 0 && (
+                      <span className="tnum">
+                        {filteredLogs.length !== logs.length
+                          ? `${filteredLogs.length.toLocaleString()} matched / ${logTotal.toLocaleString()}`
+                          : logs.length < logTotal
+                            ? `last ${logs.length.toLocaleString()} of ${logTotal.toLocaleString()}`
+                            : `${logTotal.toLocaleString()} lines`}
+                      </span>
+                    )}
+                    {logTotal > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void openInTabAsBlob(
+                            `/v2/actor-runs/${id}/logs/raw`,
+                            'text/plain; charset=utf-8'
+                          ).catch((err) =>
+                            toast.error('Could not open raw log', {
+                              description: (err as Error).message,
+                            })
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 hover:text-signal"
+                      >
+                        view raw ↗
+                      </button>
+                    )}
                   </div>
-                )}
+                </div>
+
+                {/* Scrollable log output */}
+                <div className="flex-1 overflow-auto p-4 font-mono text-[11px]">
+                  {logs.length === 0 ? (
+                    <div className="h-full grid place-items-center text-muted-foreground/60">
+                      [ NO LOG OUTPUT ]
+                    </div>
+                  ) : filteredLogs.length === 0 ? (
+                    <div className="h-full grid place-items-center text-muted-foreground/60 text-center">
+                      <div>
+                        <p>[ NO MATCHING LOG LINES ]</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogLevelFilter('ALL');
+                            setLogSearch('');
+                          }}
+                          className="mt-2 text-[10px] text-signal hover:underline uppercase tracking-wider"
+                        >
+                          reset filters
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {filteredLogs.map((log, i) => {
+                        const lvl = (log.level || '').toUpperCase();
+                        const isError = lvl === 'ERROR' || lvl === 'FATAL';
+                        const isFirstError = i === firstErrorIndex;
+                        return (
+                          <div
+                            key={i}
+                            ref={isFirstError ? firstErrorRef : undefined}
+                            className={cn(
+                              'flex gap-3 hover:bg-secondary/40 px-1 py-0.5 rounded-sm',
+                              isError && 'bg-fail/5'
+                            )}
+                          >
+                            <span className="text-muted-foreground/60 shrink-0 w-[80px] tnum">
+                              {(() => {
+                                try {
+                                  return new Date(log.timestamp).toISOString().split('T')[1].slice(0, 8);
+                                } catch {
+                                  return '--:--:--';
+                                }
+                              })()}
+                            </span>
+                            <span
+                              className={cn(
+                                'shrink-0 w-[52px] tracking-wider',
+                                lvl === 'INFO' && 'text-info',
+                                (lvl === 'WARN' || lvl === 'WARNING') && 'text-warn',
+                                isError && 'text-fail font-semibold',
+                                lvl === 'DEBUG' && 'text-muted-foreground'
+                              )}
+                            >
+                              {log.level}
+                            </span>
+                            <span className="text-foreground whitespace-pre-wrap break-all">
+                              {log.message}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      <div ref={logsEndRef} />
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

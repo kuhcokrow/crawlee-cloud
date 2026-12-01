@@ -508,6 +508,49 @@ UPDATE webhooks w
 SET org_id = r.org_id
 FROM runs r
 WHERE w.run_id = r.id AND w.org_id IS NULL AND r.org_id IS NOT NULL;
+
+-- Actor Tasks (saved input & run option presets per actor)
+CREATE TABLE IF NOT EXISTS actor_tasks (
+  id VARCHAR(21) PRIMARY KEY,
+  user_id VARCHAR(21) REFERENCES users(id) ON DELETE CASCADE,
+  org_id VARCHAR(21) REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_id VARCHAR(21) NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  title TEXT,
+  description TEXT,
+  input JSONB DEFAULT '{}'::jsonb,
+  options JSONB,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  modified_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_actor_tasks_user ON actor_tasks(user_id);
+CREATE INDEX IF NOT EXISTS idx_actor_tasks_org ON actor_tasks(org_id) WHERE org_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_actor_tasks_actor ON actor_tasks(actor_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_actor_tasks_org_name
+  ON actor_tasks(org_id, name) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_actor_tasks_personal_name
+  ON actor_tasks(user_id, name) WHERE org_id IS NULL;
+
+-- Workspace Audit Logs
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id VARCHAR(21) PRIMARY KEY,
+  user_id VARCHAR(21) REFERENCES users(id) ON DELETE SET NULL,
+  user_email TEXT,
+  org_id VARCHAR(21) REFERENCES organizations(id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  resource_type TEXT NOT NULL,
+  resource_id TEXT,
+  metadata JSONB,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_org_created
+  ON audit_logs(org_id, created_at DESC) WHERE org_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
+  ON audit_logs(user_id, created_at DESC) WHERE org_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
 `;
 
 export async function migrate(): Promise<void> {

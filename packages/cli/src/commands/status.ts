@@ -7,7 +7,7 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 
 interface RunInfo {
   id: string;
@@ -65,9 +65,7 @@ export const statusCommand = new Command('status')
     const fetchStatus = async (): Promise<RunInfo | null> => {
       try {
         const response = await fetch(`${config.apiBaseUrl}/v2/actor-runs/${runId}`, {
-          headers: {
-            Authorization: `Bearer ${config.token}`,
-          },
+          headers: buildAuthHeaders(config),
         });
 
         if (!response.ok) {

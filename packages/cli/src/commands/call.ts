@@ -8,7 +8,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
 import fs from 'fs-extra';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 
 /**
  * Collector for -e KEY=VALUE options (can be used multiple times)
@@ -79,7 +79,7 @@ export const callCommand = new Command('call')
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.token}`,
+          ...buildAuthHeaders(config),
         },
         body: JSON.stringify({
           input: inputData,
@@ -110,7 +110,7 @@ export const callCommand = new Command('call')
           await sleep(2000);
 
           const statusResponse = await fetch(`${config.apiBaseUrl}/v2/actor-runs/${runId}`, {
-            headers: { Authorization: `Bearer ${config.token}` },
+            headers: buildAuthHeaders(config),
           });
 
           const statusResult = (await statusResponse.json()) as { data: { status: string } };
@@ -127,7 +127,7 @@ export const callCommand = new Command('call')
           // Fetch and display output
           const outputResponse = await fetch(
             `${config.apiBaseUrl}/v2/actor-runs/${runId}/key-value-store/records/OUTPUT`,
-            { headers: { Authorization: `Bearer ${config.token}` } }
+            { headers: buildAuthHeaders(config) }
           );
 
           if (outputResponse.ok) {

@@ -8,6 +8,9 @@
  *   push             Push Actor to platform
  *   call <actor>     Call a remote Actor
  *   abort [run-id]   Abort a run or all active runs (--all)
+ *   dataset          Inspect and export dataset items (json/csv/jsonl)
+ *   schedule         Manage cron schedules for Actors
+ *   task             List and run saved Actor Tasks
  *   logs <run-id>    View run logs
  *   status <run-id>  Check run status
  *   login            Authenticate with platform
@@ -23,6 +26,9 @@ import { devCommand } from './commands/dev.js';
 import { pushCommand } from './commands/push.js';
 import { callCommand } from './commands/call.js';
 import { abortCommand } from './commands/abort.js';
+import { datasetCommand } from './commands/dataset.js';
+import { scheduleCommand } from './commands/schedule.js';
+import { taskCommand } from './commands/task.js';
 import { logsCommand } from './commands/logs.js';
 import { statusCommand } from './commands/status.js';
 import { loginCommand } from './commands/login.js';
@@ -50,6 +56,9 @@ program.addCommand(devCommand);
 program.addCommand(pushCommand);
 program.addCommand(callCommand);
 program.addCommand(abortCommand);
+program.addCommand(datasetCommand);
+program.addCommand(scheduleCommand);
+program.addCommand(taskCommand);
 program.addCommand(logsCommand);
 program.addCommand(statusCommand);
 program.addCommand(loginCommand);

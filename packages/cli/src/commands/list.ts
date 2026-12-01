@@ -6,7 +6,7 @@
 
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { getConfig } from '../utils/config.js';
+import { buildAuthHeaders, getConfig } from '../utils/config.js';
 
 interface Actor {
   id: string;
@@ -72,7 +72,7 @@ export const listCommand = new Command('list')
     try {
       if (showActors) {
         const res = await fetch(`${config.apiBaseUrl}/v2/acts?limit=${String(limit)}`, {
-          headers: { Authorization: `Bearer ${config.token}` },
+          headers: buildAuthHeaders(config),
         });
 
         if (!res.ok) {
@@ -86,7 +86,7 @@ export const listCommand = new Command('list')
 
         // Fetch recent runs to show last run per actor
         const runsRes = await fetch(`${config.apiBaseUrl}/v2/actor-runs?limit=200`, {
-          headers: { Authorization: `Bearer ${config.token}` },
+          headers: buildAuthHeaders(config),
         });
         const runsData = runsRes.ok
           ? ((await runsRes.json()) as { data: { items: Run[] } })
@@ -130,7 +130,7 @@ export const listCommand = new Command('list')
 
       if (showRuns) {
         const res = await fetch(`${config.apiBaseUrl}/v2/actor-runs?limit=${String(limit)}`, {
-          headers: { Authorization: `Bearer ${config.token}` },
+          headers: buildAuthHeaders(config),
         });
 
         if (!res.ok) {
@@ -144,7 +144,7 @@ export const listCommand = new Command('list')
 
         // Fetch actor names for display
         const actorRes = await fetch(`${config.apiBaseUrl}/v2/acts?limit=200`, {
-          headers: { Authorization: `Bearer ${config.token}` },
+          headers: buildAuthHeaders(config),
         });
         const actorData = actorRes.ok
           ? ((await actorRes.json()) as { data: { items: Actor[] } })

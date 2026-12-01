@@ -51,3 +51,14 @@ export const AbortAllRunsBodySchema = z.object({
 });
 
 export type AbortAllRunsBody = z.infer<typeof AbortAllRunsBodySchema>;
+
+/**
+ * Querystring for GET /v2/actor-runs/actor-analytics.
+ * Aggregates per-actor success rate, duration, peak RAM, items, and estimated cost.
+ */
+export const RunsActorAnalyticsQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(90).optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional(),
+});
+
+export type RunsActorAnalyticsQuery = z.infer<typeof RunsActorAnalyticsQuerySchema>;

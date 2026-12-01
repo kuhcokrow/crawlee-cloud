@@ -12,6 +12,7 @@ import {
   ListRunsQuerySchema,
   RunsHistogramQuerySchema,
   AbortAllRunsBodySchema,
+  RunsActorAnalyticsQuerySchema,
 } from '../schemas/runs.js';
 import { config } from '../config.js';
 import { computeYourCostUsd, type CostWindow } from '../lib/run-cost.js';
@@ -21,6 +22,7 @@ import {
   buildWorkspaceWhere,
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
+import { recordAuditLog } from '../lib/audit.js';
 
 interface RunRow {
   id: string;
@@ -279,6 +281,126 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
+   * GET /v2/actor-runs/actor-analytics - Per-actor performance & cost breakdown.
+   *
+   * Returns success rate, average duration, peak RAM, scraped items, and estimated
+   * Apify compute-unit cost grouped by actor over the trailing `days` window.
+   */
+  fastify.get('/actor-runs/actor-analytics', async (request) => {
+    const q = RunsActorAnalyticsQuerySchema.parse(request.query);
+    const days = q.days ?? 7;
+    const limit = q.limit ?? 10;
+
+    const ws = await getRequestWorkspace(request);
+    const params: unknown[] = [];
+    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params, 'r');
+    params.push(days);
+    const daysParam = `$${params.length}`;
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+
+    const result = await query<{
+      actor_id: string | null;
+      actor_name: string | null;
+      actor_title: string | null;
+      total_runs: string;
+      succeeded_runs: string;
+      failed_runs: string;
+      aborted_runs: string;
+      active_runs: string;
+      avg_duration_secs: string | null;
+      avg_peak_memory_mb: string | null;
+      max_peak_memory_mb: string | null;
+      total_items: string;
+      total_compute_units: string;
+      last_run_at: Date | null;
+    }>(
+      `SELECT
+         r.actor_id,
+         a.name AS actor_name,
+         a.title AS actor_title,
+         COUNT(*)::text AS total_runs,
+         COUNT(*) FILTER (WHERE r.status = 'SUCCEEDED')::text AS succeeded_runs,
+         COUNT(*) FILTER (WHERE r.status IN ('FAILED', 'TIMED-OUT'))::text AS failed_runs,
+         COUNT(*) FILTER (WHERE r.status = 'ABORTED')::text AS aborted_runs,
+         COUNT(*) FILTER (WHERE r.status IN ('READY', 'RUNNING'))::text AS active_runs,
+         AVG(
+           CASE
+             WHEN r.started_at IS NOT NULL AND r.finished_at IS NOT NULL
+             THEN GREATEST(0, EXTRACT(EPOCH FROM (r.finished_at - r.started_at)))
+             ELSE NULL
+           END
+         )::text AS avg_duration_secs,
+         AVG(r.peak_memory_mb)::text AS avg_peak_memory_mb,
+         MAX(r.peak_memory_mb)::text AS max_peak_memory_mb,
+         COALESCE(SUM(COALESCE(d.item_count, 0)), 0)::text AS total_items,
+         COALESCE(SUM(
+           CASE
+             WHEN r.started_at IS NOT NULL AND r.finished_at IS NOT NULL
+             THEN (COALESCE(r.memory_mbytes, 1024)::numeric / 1024.0) *
+                  (GREATEST(0, EXTRACT(EPOCH FROM (r.finished_at - r.started_at))) / 3600.0)
+             ELSE 0
+           END
+         ), 0)::text AS total_compute_units,
+         MAX(r.created_at) AS last_run_at
+       FROM runs r
+       LEFT JOIN actors a ON a.id = r.actor_id
+       LEFT JOIN datasets d ON d.id = r.default_dataset_id
+       WHERE ${wsWhere}
+         AND r.created_at >= NOW() - make_interval(days => ${daysParam})
+       GROUP BY r.actor_id, a.name, a.title
+       ORDER BY COUNT(*) DESC, MAX(r.created_at) DESC
+       LIMIT ${limitParam}`,
+      params
+    );
+
+    const items = result.rows.map((row) => {
+      const totalRuns = parseInt(row.total_runs, 10);
+      const succeededRuns = parseInt(row.succeeded_runs, 10);
+      const failedRuns = parseInt(row.failed_runs, 10);
+      const abortedRuns = parseInt(row.aborted_runs, 10);
+      const activeRuns = parseInt(row.active_runs, 10);
+      const finishedDecisive = succeededRuns + failedRuns;
+      const successRatePct =
+        finishedDecisive > 0 ? Math.round((succeededRuns / finishedDecisive) * 1000) / 10 : null;
+      const avgDurationSecs =
+        row.avg_duration_secs !== null ? Math.round(parseFloat(row.avg_duration_secs) * 10) / 10 : null;
+      const avgPeakMemoryMb =
+        row.avg_peak_memory_mb !== null ? Math.round(parseFloat(row.avg_peak_memory_mb)) : null;
+      const maxPeakMemoryMb =
+        row.max_peak_memory_mb !== null ? parseInt(row.max_peak_memory_mb, 10) : null;
+      const totalItems = parseInt(row.total_items, 10);
+      const computeUnits = parseFloat(row.total_compute_units) || 0;
+      const estimatedApifyCostUsd = Math.round(computeUnits * config.apifyCuPrice * 1e4) / 1e4;
+
+      return {
+        actorId: row.actor_id,
+        actorName: row.actor_name,
+        actorTitle: row.actor_title,
+        totalRuns,
+        succeededRuns,
+        failedRuns,
+        abortedRuns,
+        activeRuns,
+        successRatePct,
+        avgDurationSecs,
+        avgPeakMemoryMb,
+        maxPeakMemoryMb,
+        totalItems,
+        estimatedApifyCostUsd,
+        lastRunAt: row.last_run_at,
+      };
+    });
+
+    return {
+      data: {
+        days,
+        items,
+      },
+    };
+  });
+
+  /**
    * POST /v2/actor-runs/abort-all - Abort all active (RUNNING and/or READY) runs
    * in the active workspace, optionally scoped to a single actor or status subset.
    *
@@ -351,6 +473,22 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
           );
         }
       }
+    }
+
+    if (abortedRunIds.length > 0) {
+      void recordAuditLog(request, {
+        action: 'run.abort_all',
+        resourceType: 'run',
+        resourceId: body.actorId ?? null,
+        orgId: ws.orgId,
+        metadata: {
+          abortedCount: abortedRunIds.length,
+          abortedRunningCount: runningRunIds.length,
+          abortedQueuedCount,
+          actorId: body.actorId ?? null,
+          statuses,
+        },
+      });
     }
 
     return {
@@ -872,6 +1010,13 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       } catch (err) {
         fastify.log.warn(`Failed to publish run:abort for ${runId}: ${(err as Error).message}`);
       }
+
+      void recordAuditLog(request, {
+        action: 'run.abort',
+        resourceType: 'run',
+        resourceId: runId,
+        metadata: { actorId: result.rows[0].actor_id },
+      });
 
       return { data: formatRun(result.rows[0]) };
     }

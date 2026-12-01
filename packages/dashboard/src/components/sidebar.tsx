@@ -21,6 +21,8 @@ import {
   Cpu,
   Trash2,
   Users,
+  ListChecks,
+  ScrollText,
 } from 'lucide-react';
 import { APP_VERSION } from '@/lib/constants';
 import { cn } from '@/lib/utils';
@@ -47,6 +49,7 @@ export const navGroups: Group[] = [
     label: 'Run',
     items: [
       { href: '/runs', label: 'Runs', icon: Play },
+      { href: '/tasks', label: 'Tasks', icon: ListChecks },
       { href: '/schedules', label: 'Schedules', icon: CalendarClock },
     ],
   },
@@ -70,7 +73,10 @@ export const navGroups: Group[] = [
   {
     id: 'collab',
     label: 'Workspace',
-    items: [{ href: '/teams', label: 'Teams & Org', icon: Users }],
+    items: [
+      { href: '/teams', label: 'Teams & Org', icon: Users },
+      { href: '/audit-logs', label: 'Audit Log', icon: ScrollText },
+    ],
   },
   {
     id: 'integrate',
