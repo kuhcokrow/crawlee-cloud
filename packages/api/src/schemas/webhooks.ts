@@ -16,7 +16,7 @@ export const CreateWebhookSchema = z.object({
   requestUrl: z.string().url(),
   payloadTemplate: z.string().max(10000).optional(),
   actorId: z.string().max(21).optional(),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   description: z.string().max(1000).optional(),
   isEnabled: z.boolean().optional(),
 });

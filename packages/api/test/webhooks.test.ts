@@ -73,7 +73,7 @@ describe('Webhook Routes', () => {
           error: {
             type: 'validation_error',
             message: 'Validation failed',
-            details: error.errors,
+            details: error.issues,
           },
         });
       }
@@ -483,7 +483,7 @@ describe('Webhook Routes', () => {
         ok: true,
         status: 200,
         text: async () => 'ok',
-      } as Response);
+      });
 
       const response = await app.inject({
         method: 'POST',
@@ -523,7 +523,7 @@ describe('Webhook Routes', () => {
         ok: false,
         status: 503,
         text: async () => 'service unavailable',
-      } as Response);
+      });
 
       const response = await app.inject({
         method: 'POST',
@@ -599,7 +599,7 @@ describe('Webhook Routes', () => {
             }),
           ],
         });
-      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' } as Response);
+      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' });
 
       const response = await app.inject({
         method: 'POST',
@@ -629,7 +629,7 @@ describe('Webhook Routes', () => {
         .mockResolvedValueOnce({
           rows: [createDeliveryRow({ status: 'DELIVERED', response_status: 200 })],
         });
-      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' } as Response);
+      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' });
 
       await app.inject({
         method: 'POST',
@@ -696,7 +696,7 @@ describe('Webhook Routes', () => {
           ok: true,
           status: 200,
           text: async () => 'ok',
-        } as Response);
+        });
 
         await app.inject({
           method: 'POST',
@@ -740,7 +740,7 @@ describe('Webhook Routes', () => {
           ok: true,
           status: 200,
           text: async () => 'ok',
-        } as Response);
+        });
 
         const response = await app.inject({
           method: 'POST',
