@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { BrandStrip, NavContents, OperatorFooter } from '@/components/sidebar';
+import { WorkspaceSwitcher } from '@/components/workspace-switcher';
 import { cn } from '@/lib/utils';
 
 /*
@@ -81,6 +82,7 @@ export function MobileNavButton() {
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
+            <WorkspaceSwitcher onSwitched={() => setOpen(false)} />
             <NavContents onNavigate={() => setOpen(false)} />
             <OperatorFooter />
           </div>

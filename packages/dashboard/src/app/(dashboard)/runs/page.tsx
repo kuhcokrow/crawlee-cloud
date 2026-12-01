@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   Activity,
   Ban,
@@ -17,6 +18,7 @@ import {
 import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
+import { TableSkeleton } from '@/components/ui/skeleton';
 import type { Actor, Run } from '@/lib/api';
 import { abortAllRuns, abortRun, getActors, getRunCosts, listRuns, rerunRun } from '@/lib/api';
 import { FETCH_ALL_LIMIT, PAGE_SIZE } from '@/lib/constants';
@@ -32,7 +34,7 @@ import { useToast } from '@/components/ui/toast';
   grows fast enough that client-side fetch-everything-then-filter would lie
   to the operator about what they're seeing past the first page. So:
 
-    - status filter         → server-side (indexed, returns real total)
+    - status & actor filter → server-side (indexed, returns real total)
     - pagination (prev/next)→ server-side (offset + limit)
     - search box            → client-side, scoped to the current page
                               and labeled as such, to set the right
@@ -44,6 +46,22 @@ import { useToast } from '@/components/ui/toast';
 */
 
 type StatusGroup = 'all' | 'queued' | 'running' | 'succeeded' | 'failed' | 'aborted';
+
+const VALID_STATUS_GROUPS = new Set<StatusGroup>([
+  'all',
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'aborted',
+]);
+
+function parseStatusGroup(raw: string | null): StatusGroup {
+  if (raw && VALID_STATUS_GROUPS.has(raw as StatusGroup)) {
+    return raw as StatusGroup;
+  }
+  return 'all';
+}
 
 const STATUS_GROUPS: Record<Exclude<StatusGroup, 'all'>, Run['status'][]> = {
   queued: ['READY'],
@@ -82,9 +100,18 @@ function fmtCost(v: number | null | undefined): string | null {
   return v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`;
 }
 
-export default function RunsPage() {
+function RunsPageContent() {
   const toast = useToast();
   const confirm = useConfirm();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+
+  // URL-synced filters so operators can share/bookmark filtered views
+  // (e.g. `/runs?status=failed&actorId=abc123`) and navigate back cleanly.
+  const statusFilter = parseStatusGroup(searchParams.get('status'));
+  const actorFilter = searchParams.get('actorId') ?? '';
+
   const [items, setItems] = useState<Run[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -99,7 +126,6 @@ export default function RunsPage() {
   const [actors, setActors] = useState<Record<string, Actor>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusGroup>('all');
   const [costs, setCosts] = useState<Record<string, number | null>>({});
   // Rerun bookkeeping: in-flight ids (spinner + disabled) and ids already
   // rerun this session (the origin row STAYS terminal after a rerun —
@@ -110,70 +136,94 @@ export default function RunsPage() {
   const [bulkRerun, setBulkRerun] = useState<{ done: number; total: number } | null>(null);
   const [abortingAll, setAbortingAll] = useState(false);
   const [abortingIds, setAbortingIds] = useState<Set<string>>(new Set());
+  // Live 1s clock enabled only while at least one visible row is RUNNING
+  // so elapsed durations tick smoothly without unnecessary re-renders.
+  const [nowMs, setNowMs] = useState(() => Date.now());
   // Ids we've already asked the /costs endpoint about, so the 5s poll only
   // fetches newly-finished runs. A terminal run's cost is a one-shot fetch:
   // it can drift slightly while droplet siblings are still running, but the
   // table is triage — the detail page recomputes fresh on every view.
   const costAskedRef = useRef<Set<string>>(new Set());
 
-  /**
-   * Status groups span multiple raw statuses (e.g. "running" = RUNNING|READY).
-   * The API filters one status at a time, so for a multi-status group we fan
-   * out and sum totals. The result is one page (the first matching status's
-   * page) — operators rarely need cross-status pagination, and when they do
-   * they can pick the specific status.
-   */
+  const q = search.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!q) return items;
+    return items.filter((run) => {
+      const actor = actors[run.actId];
+      const haystack = [run.id, run.actId, actor?.name ?? '', actor?.title ?? '']
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [items, actors, q]);
+
+  function updateFilters(nextStatus: StatusGroup, nextActorId: string) {
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextStatus === 'all') params.delete('status');
+    else params.set('status', nextStatus);
+    if (!nextActorId) params.delete('actorId');
+    else params.set('actorId', nextActorId);
+    const qs = params.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname);
+  }
+
   /**
    * Fetch the current page.
    *
    * `silent` suppresses the global `loading` flag — used by the 5s
-   * auto-refresh interval. Without it, every polling tick flashes the
-   * entire grid to the `[ LOADING · · · ]` placeholder for the duration
-   * of the network round-trip, which is jarring at the operator's eye
-   * level (flagged on PR #53 by gemini-code-assist). Initial mount and
-   * filter-change still pass `silent=false` so the operator gets visible
-   * feedback on the calls they actually initiated.
+   * auto-refresh interval. Initial mount and filter-change still pass
+   * `silent=false` so the operator gets visible feedback on the calls
+   * they actually initiated.
    */
-  async function loadPage(group: StatusGroup, off: number, silent = false) {
-    if (!silent) setLoading(true);
-    try {
-      if (group === 'all') {
-        const page = await listRuns({ limit: PAGE_SIZE, offset: off });
-        setItems(page.items);
-        setTotal(page.total);
-        setOffset(page.offset);
-      } else {
-        const statuses = STATUS_GROUPS[group];
-        const pages = await Promise.all(
-          statuses.map((s) => listRuns({ status: s, limit: PAGE_SIZE, offset: off }))
-        );
-        // Merge multi-status pages by created_at desc, take first PAGE_SIZE.
-        const merged = pages
-          .flatMap((p) => p.items)
-          .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))
-          .slice(0, PAGE_SIZE);
-        setItems(merged);
-        setTotal(pages.reduce((acc, p) => acc + p.total, 0));
-        setOffset(off);
+  const loadPage = useCallback(
+    async (group: StatusGroup, off: number, actorId: string, silent = false) => {
+      if (!silent) setLoading(true);
+      const actorParam = actorId || undefined;
+      try {
+        if (group === 'all') {
+          const page = await listRuns({ limit: PAGE_SIZE, offset: off, actorId: actorParam });
+          setItems(page.items);
+          setTotal(page.total);
+          setOffset(page.offset);
+        } else {
+          const statuses = STATUS_GROUPS[group];
+          const pages = await Promise.all(
+            statuses.map((s) =>
+              listRuns({ status: s, limit: PAGE_SIZE, offset: off, actorId: actorParam })
+            )
+          );
+          // Merge multi-status pages by created_at desc, take first PAGE_SIZE.
+          const merged = pages
+            .flatMap((p) => p.items)
+            .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))
+            .slice(0, PAGE_SIZE);
+          setItems(merged);
+          setTotal(pages.reduce((acc, p) => acc + p.total, 0));
+          setOffset(off);
+        }
+      } catch (err) {
+        if (!silent) {
+          toast.error('Failed to load runs', {
+            description: err instanceof Error ? err.message : 'Could not query run history',
+          });
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } catch (err) {
-      if (!silent) {
-        toast.error('Failed to load runs', {
-          description: err instanceof Error ? err.message : 'Could not query run history',
-        });
-      }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }
+    },
+    [toast]
+  );
 
   /** One lightweight COUNT request per chip — limit=1 keeps the page payload tiny. */
-  async function loadCounts() {
-    const allP = listRuns({ limit: 1 });
+  async function loadCounts(actorId: string) {
+    const actorParam = actorId || undefined;
+    const allP = listRuns({ limit: 1, actorId: actorParam });
     const groupPs: Array<Promise<{ key: StatusGroup; total: number }>> = (
       Object.entries(STATUS_GROUPS) as Array<[Exclude<StatusGroup, 'all'>, Run['status'][]]>
     ).map(async ([key, statuses]) => {
-      const subs = await Promise.all(statuses.map((s) => listRuns({ status: s, limit: 1 })));
+      const subs = await Promise.all(
+        statuses.map((s) => listRuns({ status: s, limit: 1, actorId: actorParam }))
+      );
       return { key, total: subs.reduce((acc, p) => acc + p.total, 0) };
     });
     const [all, ...groups] = await Promise.all([allP, ...groupPs]);
@@ -198,18 +248,14 @@ export default function RunsPage() {
 
   /**
    * Full refresh: page + status-chip counts + actor metadata.
-   *
-   * Used by the explicit "refresh" affordance and the filter-change
-   * effect — NOT the 5s polling tick. The polling tick uses
-   * `pollTick` below, which is intentionally narrower.
-   *
-   * `silent` is forwarded to `loadPage` so callers that don't want the
-   * global `loading` flag flipped (e.g. background revalidation) can
-   * suppress the LOADING placeholder render.
    */
   async function refresh(silent = false) {
     try {
-      await Promise.all([loadPage(statusFilter, offset, silent), loadCounts(), loadActors()]);
+      await Promise.all([
+        loadPage(statusFilter, offset, actorFilter, silent),
+        loadCounts(actorFilter),
+        loadActors(),
+      ]);
     } catch (err) {
       toast.error('Failed to refresh runs', {
         description: err instanceof Error ? err.message : 'Could not query run data',
@@ -220,28 +266,13 @@ export default function RunsPage() {
   /**
    * Narrow tick used by the 5s auto-refresh interval. Re-fetches only
    * what the operator is actively watching — the runs page.
-   *
-   * Pre-v1.0 the polling tick called `refresh(silent=true)`, which fans
-   * out into ~10 requests per tick: 1 page + 8 status-count COUNTs +
-   * 1 large actor-metadata fetch. At a 5-operator team that's 600
-   * req/min on `/v2/actor-runs` for data that mostly doesn't change.
-   *
-   * Trade-off: status-chip counts and actor titles stay at their
-   * last-loaded values until the next mount / filter-change /
-   * explicit refresh. For an ops console where the operator is
-   * watching the runs table for new rows and status transitions,
-   * 5-second-stale chip counts are fine. Actor titles change on the
-   * order of minutes-to-hours (push-driven), not seconds.
    */
   async function pollTick() {
-    await loadPage(statusFilter, offset, /* silent */ true);
+    await loadPage(statusFilter, offset, actorFilter, /* silent */ true);
   }
 
   /**
    * Mark a rerun as handled, under BOTH the row's id and its chain key.
-   * The chain key keeps sibling rows of the same lineage (an origin and
-   * its failed rerun, both terminal and both on this page) out of a
-   * later bulk run, where they'd only earn a 409 rerun-already-active.
    */
   function markRerunDone(run: Run) {
     setRerunDoneIds((prev) => new Set(prev).add(run.id).add(run.originRunId ?? run.id));
@@ -249,9 +280,6 @@ export default function RunsPage() {
 
   async function handleRerunOne(run: Run) {
     const id = run.id;
-    // Mutual exclusion with the bulk path — guarded here and not only on
-    // the button, because the duplicate-POST window is the in-flight one:
-    // the dialog is closed and the row button is live again by then.
     if (bulkRerun !== null || rerunningIds.has(id)) return;
     const ok = await confirm({
       title: 'Rerun this run?',
@@ -265,9 +293,10 @@ export default function RunsPage() {
       await rerunRun(id);
       markRerunDone(run);
       toast.success('Rerun started');
-      // Silent reload so the new READY run shows up now, not at the next
-      // 5s tick (visible under "All" / "Running"; this row is unchanged).
-      await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+      await Promise.all([
+        loadPage(statusFilter, offset, actorFilter, true),
+        loadCounts(actorFilter),
+      ]);
     } catch (err) {
       toast.error('Failed to rerun', { description: (err as Error).message });
     } finally {
@@ -280,8 +309,6 @@ export default function RunsPage() {
   }
 
   async function handleRerunAllFailed() {
-    // Same reasoning as handleRerunOne, mirrored: never fan out while a
-    // per-row rerun is still unanswered.
     if (bulkRerun !== null || rerunningIds.size > 0) return;
     const targets = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds);
     if (targets.length === 0) return;
@@ -295,9 +322,6 @@ export default function RunsPage() {
     if (!ok) return;
     setBulkRerun({ done: 0, total: targets.length });
     const failures: string[] = [];
-    // Sequential on purpose: ≤PAGE_SIZE body-less POSTs finish in seconds,
-    // each publish independently wakes the runners, and sequencing avoids
-    // hammering the API with a 50-request burst.
     for (const run of targets) {
       try {
         await rerunRun(run.id);
@@ -318,7 +342,7 @@ export default function RunsPage() {
           .join(', ')} — input may be reaped or a rerun of that run is already active.`,
       });
     }
-    await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+    await Promise.all([loadPage(statusFilter, offset, actorFilter, true), loadCounts(actorFilter)]);
   }
 
   async function handleAbortOne(run: Run) {
@@ -338,7 +362,10 @@ export default function RunsPage() {
     try {
       await abortRun(id);
       toast.success('Run aborted');
-      await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+      await Promise.all([
+        loadPage(statusFilter, offset, actorFilter, true),
+        loadCounts(actorFilter),
+      ]);
     } catch (err) {
       toast.error('Failed to abort run', { description: (err as Error).message });
     } finally {
@@ -357,16 +384,20 @@ export default function RunsPage() {
       counts.running > 0 ? `${counts.running.toLocaleString()} running` : null,
       counts.queued > 0 ? `${counts.queued.toLocaleString()} queued` : null,
     ].filter(Boolean);
+    const scopedActor = actorFilter ? actors[actorFilter] : null;
+    const scopeLabel = scopedActor
+      ? `for actor "${scopedActor.title || scopedActor.name}"`
+      : 'in the current workspace';
     const ok = await confirm({
       tone: 'danger',
       title: `Abort all ${activeTotal.toLocaleString()} active run${activeTotal === 1 ? '' : 's'}?`,
-      description: `This will abort ${parts.join(' and ')} run${activeTotal === 1 ? '' : 's'} in the current workspace. Running containers will receive SIGTERM; queued runs will be cancelled before starting. Data already written stays.`,
+      description: `This will abort ${parts.join(' and ')} run${activeTotal === 1 ? '' : 's'} ${scopeLabel}. Running containers will receive SIGTERM; queued runs will be cancelled before starting. Data already written stays.`,
       confirmLabel: `abort all (${activeTotal.toLocaleString()})`,
     });
     if (!ok) return;
     setAbortingAll(true);
     try {
-      const res = await abortAllRuns();
+      const res = await abortAllRuns(actorFilter ? { actorId: actorFilter } : undefined);
       if (res.abortedCount === 0) {
         toast.info('No active runs to abort');
       } else {
@@ -374,7 +405,10 @@ export default function RunsPage() {
           description: `${res.abortedRunningCount} running, ${res.abortedQueuedCount} queued`,
         });
       }
-      await Promise.all([loadPage(statusFilter, offset, true), loadCounts()]);
+      await Promise.all([
+        loadPage(statusFilter, offset, actorFilter, true),
+        loadCounts(actorFilter),
+      ]);
     } catch (err) {
       toast.error('Failed to abort runs', { description: (err as Error).message });
     } finally {
@@ -382,29 +416,55 @@ export default function RunsPage() {
     }
   }
 
-  // First mount: kick off counts + actors. Page load happens via the
-  // status-filter effect, which fires on mount with the default 'all' filter.
+  // Load actor catalog once on mount.
   useEffect(() => {
-    void Promise.all([loadCounts(), loadActors()]).catch((err: unknown) => {
-      toast.error('Failed to load run filters', {
-        description: err instanceof Error ? err.message : 'Could not query run metadata',
+    let alive = true;
+    void getActors({ limit: FETCH_ALL_LIMIT })
+      .then((a) => {
+        if (!alive) return;
+        const map: Record<string, Actor> = {};
+        a.items.forEach((x) => (map[x.id] = x));
+        setActors(map);
+      })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        toast.error('Failed to load actors', {
+          description: err instanceof Error ? err.message : 'Could not query actor metadata',
+        });
       });
-    });
+    return () => {
+      alive = false;
+    };
   }, [toast]);
 
-  // Status filter changed (or initial mount): jump to page 0 and refetch.
+  // Reload status chip counts whenever the actor filter changes.
   useEffect(() => {
-    void loadPage(statusFilter, 0);
-  }, [statusFilter]);
+    let alive = true;
+    void Promise.resolve()
+      .then(() => loadCounts(actorFilter))
+      .catch((err: unknown) => {
+        if (!alive) return;
+        toast.error('Failed to load run counts', {
+          description: err instanceof Error ? err.message : 'Could not query run counts',
+        });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [actorFilter, toast]);
 
-  // Live updates: re-fetch the current page every POLL_RUNS_MS via
-  // pollTick (narrow — page only, no count fan-out, no actor metadata).
-  // The interval calls through a ref so it always invokes the latest
-  // `pollTick` (which closes over current `statusFilter` and `offset`)
-  // without needing to be recreated on every render. Putting `pollTick`
-  // directly in deps would tear down and rebuild the interval on every
-  // state change — fine, but noisier; the ref form is the idiomatic
-  // React 18+ pattern for stable timers over changing state.
+  // Status or actor filter changed (or initial mount): jump to page 0 and refetch.
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) return loadPage(statusFilter, 0, actorFilter);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [statusFilter, actorFilter, loadPage]);
+
+  // Live updates: re-fetch the current page every POLL_RUNS_MS via pollTick.
   const pollTickRef = useRef(pollTick);
   useEffect(() => {
     pollTickRef.current = pollTick;
@@ -416,10 +476,16 @@ export default function RunsPage() {
     return () => clearInterval(id);
   }, []);
 
+  // Live 1s elapsed-duration ticker while any visible run is RUNNING.
+  const hasRunning = useMemo(() => items.some((r) => r.status === 'RUNNING'), [items]);
+  useEffect(() => {
+    if (!hasRunning) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [hasRunning]);
+
   // Cost decoration: after every page load / poll tick, batch-fetch costs
-  // for visible terminal runs we haven't asked about yet — one request per
-  // new batch, nothing when the page is quiet. Failures un-mark the ids so
-  // the next tick retries; cells just stay "—" meanwhile.
+  // for visible terminal runs we haven't asked about yet.
   useEffect(() => {
     const wanted = items
       .filter((r) => COST_TERMINAL.has(r.status) && !costAskedRef.current.has(r.id))
@@ -439,36 +505,23 @@ export default function RunsPage() {
       });
   }, [items]);
 
-  const q = search.trim().toLowerCase();
-  // In-page search only — labelled as such so the operator knows it doesn't
-  // span the whole result set.
-  const filtered = useMemo(() => {
-    if (!q) return items;
-    return items.filter((run) => {
-      const actor = actors[run.actId];
-      const haystack = [run.id, run.actId, actor?.name ?? '', actor?.title ?? '']
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [items, actors, q]);
+  const sortedActors = useMemo(
+    () =>
+      Object.values(actors).sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name)),
+    [actors]
+  );
 
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + items.length, total);
   const canPrev = offset > 0;
   const canNext = offset + PAGE_SIZE < total;
 
-  // Bulk-rerun candidates on the visible page. Drives both the button's
-  // visibility (failed filter only) and its count label, so the bounded
-  // "this page only" scope is explicit before the confirm even opens.
-  // Same chain-deduped list the handler fires, so the label never
-  // promises more reruns than actually get sent.
   const rerunnableOnPage = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds).length;
   const activeCount = counts.running + counts.queued;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-end justify-between gap-6 pb-4 border-b border-border">
+      <div className="flex flex-wrap items-end justify-between gap-6 pb-4 border-b border-border">
         <div>
           <p className="eyebrow mb-2">RUN · HISTORY</p>
           <h1 className="text-[28px] leading-none font-medium tracking-tight">Runs</h1>
@@ -484,7 +537,7 @@ export default function RunsPage() {
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => void refresh()}
@@ -530,17 +583,35 @@ export default function RunsPage() {
         </div>
       </div>
 
-      {/* Filter bar — search is in-page only; status chips drive the server query. */}
-      <div className="flex flex-col lg:flex-row lg:items-center gap-3">
-        <div className="relative max-w-md flex-1">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="search the current page (id / actor)"
-            className="w-full h-9 pl-9 pr-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
-          />
+      {/* Filter bar — search is in-page only; actor & status chips drive the server query. */}
+      <div className="flex flex-col xl:flex-row xl:items-center gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
+          <div className="relative max-w-md flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="search the current page (id / actor)"
+              className="w-full h-9 pl-9 pr-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
+            />
+          </div>
+          <select
+            value={actorFilter}
+            onChange={(e) => updateFilters(statusFilter, e.target.value)}
+            aria-label="Filter runs by actor"
+            className="h-9 px-2.5 rounded-sm border border-border bg-input text-[12px] font-mono text-foreground focus:outline-none focus:border-signal/50 sm:w-52 shrink-0"
+          >
+            <option value="">All actors</option>
+            {actorFilter && !actors[actorFilter] && (
+              <option value={actorFilter}>{actorFilter.slice(0, 12)}</option>
+            )}
+            {sortedActors.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.title || a.name}
+              </option>
+            ))}
+          </select>
         </div>
         <div className="flex items-center gap-1 overflow-x-auto">
           {(
@@ -573,7 +644,7 @@ export default function RunsPage() {
               <button
                 key={f.id}
                 type="button"
-                onClick={() => setStatusFilter(f.id)}
+                onClick={() => updateFilters(f.id, actorFilter)}
                 className={cn(
                   'h-8 px-3 inline-flex items-center gap-2 text-[12px] font-mono uppercase tracking-wider rounded-sm border transition-colors shrink-0',
                   isOn
@@ -593,20 +664,31 @@ export default function RunsPage() {
 
       <section className="panel">
         {loading ? (
-          <div className="grid-bg p-12 text-center">
-            <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-              [ LOADING · · · ]
-            </p>
-          </div>
+          <TableSkeleton rows={8} cols={7} />
         ) : items.length === 0 ? (
           <div className="grid-bg p-16 text-center">
             <Activity className="h-6 w-6 text-muted-foreground/40 mx-auto mb-3" />
             <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-              [ NO RUNS YET ]
+              {statusFilter !== 'all' || actorFilter ? '[ NO MATCHING RUNS ]' : '[ NO RUNS YET ]'}
             </p>
             <p className="text-[13px] text-muted-foreground mt-2">
-              Start your first run from an actor page or via{' '}
-              <code className="font-mono text-foreground">crc run</code>.
+              {statusFilter !== 'all' || actorFilter ? (
+                <>
+                  No runs match the active filters.{' '}
+                  <button
+                    type="button"
+                    onClick={() => updateFilters('all', '')}
+                    className="text-signal hover:underline font-mono text-[12px]"
+                  >
+                    clear filters
+                  </button>
+                </>
+              ) : (
+                <>
+                  Start your first run from an actor page or via{' '}
+                  <code className="font-mono text-foreground">crc run</code>.
+                </>
+              )}
             </p>
           </div>
         ) : filtered.length === 0 ? (
@@ -629,7 +711,7 @@ export default function RunsPage() {
                   {' or '}
                   <button
                     type="button"
-                    onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE)}
+                    onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE, actorFilter)}
                     className="text-signal hover:underline font-mono text-[12px]"
                   >
                     next page
@@ -639,163 +721,157 @@ export default function RunsPage() {
             </p>
           </div>
         ) : (
-          <table className="w-full text-[13px]">
-            <thead>
-              <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
-                <th className="px-5 py-2 font-normal">Run</th>
-                <th className="px-5 py-2 font-normal">Actor</th>
-                <th className="px-5 py-2 font-normal">Status</th>
-                <th className="px-5 py-2 font-normal">Duration</th>
-                <th className="px-5 py-2 font-normal text-right">RAM</th>
-                <th className="px-5 py-2 font-normal text-right">Items</th>
-                <th className="px-5 py-2 font-normal text-right">Cost</th>
-                <th className="px-5 py-2 font-normal text-right">Started</th>
-                {/* Header-less actions column: cells render a rerun button
-                    only on terminal-failed rows, so the column reads as
-                    negative space everywhere else. Always visible (no
-                    hover-reveal) — touch devices have no hover. */}
-                <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((run) => {
-                const actor = actors[run.actId];
-                return (
-                  <tr
-                    key={run.id}
-                    className="border-b border-border/60 last:border-0 hover:bg-secondary/40"
-                  >
-                    <td className="px-5 py-3 font-mono">
-                      <span className="inline-flex items-center gap-1">
-                        <AppLink
-                          href={`/runs/${run.id}`}
-                          className="text-foreground hover:text-signal"
-                        >
-                          {run.id.slice(0, 12)}
-                        </AppLink>
-                        <CopyButton value={run.id} label="Run ID" />
-                      </span>
-                    </td>
-                    <td className="px-5 py-3">
-                      {actor ? (
-                        <AppLink
-                          href={`/actors/${actor.name}`}
-                          className="text-muted-foreground hover:text-foreground font-mono text-[12px]"
-                        >
-                          {actor.title || actor.name}
-                        </AppLink>
-                      ) : (
-                        <span className="text-muted-foreground/50 italic text-[12px]">deleted</span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3">
-                      <StatusChip status={run.status} />
-                    </td>
-                    <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum">
-                      {fmtDuration(run.startedAt, run.finishedAt)}
-                    </td>
-                    <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
-                      {run.peakMemoryMb ? (
-                        <span className="text-foreground">
-                          {run.peakMemoryMb}
-                          <span className="text-muted-foreground/60 text-[10px]">
-                            /{run.options?.memoryMbytes ?? 1024} MB
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
+                  <th className="px-5 py-2 font-normal">Run</th>
+                  <th className="px-5 py-2 font-normal">Actor</th>
+                  <th className="px-5 py-2 font-normal">Status</th>
+                  <th className="px-5 py-2 font-normal">Duration</th>
+                  <th className="px-5 py-2 font-normal text-right">RAM</th>
+                  <th className="px-5 py-2 font-normal text-right">Items</th>
+                  <th className="px-5 py-2 font-normal text-right">Cost</th>
+                  <th className="px-5 py-2 font-normal text-right">Started</th>
+                  {/* Header-less actions column: cells render a rerun/abort
+                      button only where applicable, always visible for touch. */}
+                  <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((run) => {
+                  const actor = actors[run.actId];
+                  const isRunning = run.status === 'RUNNING';
+                  return (
+                    <tr
+                      key={run.id}
+                      className="border-b border-border/60 last:border-0 hover:bg-secondary/40"
+                    >
+                      <td className="px-5 py-3 font-mono whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">
+                          <AppLink
+                            href={`/runs/${run.id}`}
+                            className="text-foreground hover:text-signal"
+                          >
+                            {run.id.slice(0, 12)}
+                          </AppLink>
+                          <CopyButton value={run.id} label="Run ID" />
+                        </span>
+                      </td>
+                      <td className="px-5 py-3 whitespace-nowrap">
+                        {actor ? (
+                          <AppLink
+                            href={`/actors/${actor.name}`}
+                            className="text-muted-foreground hover:text-foreground font-mono text-[12px]"
+                          >
+                            {actor.title || actor.name}
+                          </AppLink>
+                        ) : (
+                          <span className="text-muted-foreground/50 italic text-[12px]">
+                            deleted
                           </span>
-                        </span>
-                      ) : run.options?.memoryMbytes ? (
-                        <span className="text-muted-foreground/60">
-                          {run.options.memoryMbytes} MB
-                        </span>
-                      ) : (
-                        <span className="text-muted-foreground/40">—</span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
-                      {/* Item count is the cell content; click navigates
-                          to the dataset (per user request). Three states:
-                            - no default dataset            → muted "—"
-                            - dataset present, count known  → linked count
-                            - dataset present, count = null → "?" (dataset
-                              was deleted out-of-band; still link so the
-                              user can verify) */}
-                      {run.defaultDatasetId ? (
-                        <AppLink
-                          href={`/datasets/${run.defaultDatasetId}`}
-                          className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 justify-end"
-                        >
-                          <Database className="h-3 w-3" />
-                          {run.defaultDatasetItemCount != null
-                            ? run.defaultDatasetItemCount.toLocaleString()
-                            : '?'}
-                        </AppLink>
-                      ) : (
-                        <span className="text-muted-foreground/40">—</span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
-                      {/* Your-cost only; "—" covers running (no cost yet),
-                          not-yet-loaded, and never-recorded alike — the
-                          detail page's cost card explains which. */}
-                      {fmtCost(costs[run.id]) ?? (
-                        <span className="text-muted-foreground/40">—</span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                      {/* startedAt is stamped at claim (queue wait excluded);
-                          a READY run has no start yet — show queued-since
-                          off createdAt instead of mislabeling creation as
-                          the start. */}
-                      {run.startedAt && run.status !== 'READY' ? (
-                        timeAgo(run.startedAt)
-                      ) : (
-                        <span title={`created ${timeAgo(run.createdAt)}`}>queued</span>
-                      )}
-                    </td>
-                    <td className="px-2 py-3 text-center">
-                      {ABORTABLE.has(run.status) && (
-                        <button
-                          type="button"
-                          title={run.status === 'READY' ? 'Cancel queued run' : 'Abort running run'}
-                          disabled={abortingIds.has(run.id) || abortingAll}
-                          onClick={() => void handleAbortOne(run)}
-                          className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
-                        >
-                          {abortingIds.has(run.id) ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Ban className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
-                      {RERUNNABLE.has(run.status) &&
-                        (rerunDoneIds.has(run.id) ? (
-                          // The origin row stays terminal after a rerun; the
-                          // check is the only signal it was already handled.
-                          <span title="Rerun already started this session">
-                            <Check className="h-3.5 w-3.5 inline text-signal/60" />
+                        )}
+                      </td>
+                      <td className="px-5 py-3 whitespace-nowrap">
+                        <StatusChip status={run.status} />
+                      </td>
+                      <td
+                        className={cn(
+                          'px-5 py-3 font-mono text-[11px] tnum whitespace-nowrap',
+                          isRunning ? 'text-info' : 'text-muted-foreground'
+                        )}
+                      >
+                        {fmtDuration(run.startedAt, run.finishedAt, nowMs)}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
+                        {run.peakMemoryMb ? (
+                          <span className="text-foreground">
+                            {run.peakMemoryMb}
+                            <span className="text-muted-foreground/60 text-[10px]">
+                              /{run.options?.memoryMbytes ?? 1024} MB
+                            </span>
+                          </span>
+                        ) : run.options?.memoryMbytes ? (
+                          <span className="text-muted-foreground/60">
+                            {run.options.memoryMbytes} MB
                           </span>
                         ) : (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
+                        {run.defaultDatasetId ? (
+                          <AppLink
+                            href={`/datasets/${run.defaultDatasetId}`}
+                            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 justify-end"
+                          >
+                            <Database className="h-3 w-3" />
+                            {run.defaultDatasetItemCount != null
+                              ? run.defaultDatasetItemCount.toLocaleString()
+                              : '?'}
+                          </AppLink>
+                        ) : (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
+                        {fmtCost(costs[run.id]) ?? (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                        {run.startedAt && run.status !== 'READY' ? (
+                          timeAgo(run.startedAt, nowMs)
+                        ) : (
+                          <span title={`created ${timeAgo(run.createdAt, nowMs)}`}>queued</span>
+                        )}
+                      </td>
+                      <td className="px-2 py-3 text-center whitespace-nowrap">
+                        {ABORTABLE.has(run.status) && (
                           <button
                             type="button"
-                            title="Rerun with same input"
-                            disabled={rerunningIds.has(run.id) || bulkRerun !== null}
-                            onClick={() => void handleRerunOne(run)}
-                            className="p-1 text-muted-foreground hover:text-signal disabled:opacity-40 align-middle"
+                            title={
+                              run.status === 'READY' ? 'Cancel queued run' : 'Abort running run'
+                            }
+                            disabled={abortingIds.has(run.id) || abortingAll}
+                            onClick={() => void handleAbortOne(run)}
+                            className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
                           >
-                            <RotateCcw
-                              className={cn(
-                                'h-3.5 w-3.5',
-                                rerunningIds.has(run.id) && 'animate-spin'
-                              )}
-                            />
+                            {abortingIds.has(run.id) ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Ban className="h-3.5 w-3.5" />
+                            )}
                           </button>
-                        ))}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        )}
+                        {RERUNNABLE.has(run.status) &&
+                          (rerunDoneIds.has(run.id) ? (
+                            <span title="Rerun already started this session">
+                              <Check className="h-3.5 w-3.5 inline text-signal/60" />
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Rerun with same input"
+                              disabled={rerunningIds.has(run.id) || bulkRerun !== null}
+                              onClick={() => void handleRerunOne(run)}
+                              className="p-1 text-muted-foreground hover:text-signal disabled:opacity-40 align-middle"
+                            >
+                              <RotateCcw
+                                className={cn(
+                                  'h-3.5 w-3.5',
+                                  rerunningIds.has(run.id) && 'animate-spin'
+                                )}
+                              />
+                            </button>
+                          ))}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
 
         {/* Pagination footer — only renders when there's a real page boundary
@@ -808,7 +884,9 @@ export default function RunsPage() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void loadPage(statusFilter, Math.max(0, offset - PAGE_SIZE))}
+                onClick={() =>
+                  void loadPage(statusFilter, Math.max(0, offset - PAGE_SIZE), actorFilter)
+                }
                 disabled={!canPrev || loading}
                 className="h-8 px-3 inline-flex items-center gap-1 border border-border rounded-sm hover:border-signal/40 hover:text-signal disabled:opacity-40 disabled:hover:border-border disabled:hover:text-muted-foreground"
               >
@@ -816,7 +894,7 @@ export default function RunsPage() {
               </button>
               <button
                 type="button"
-                onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE)}
+                onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE, actorFilter)}
                 disabled={!canNext || loading}
                 className="h-8 px-3 inline-flex items-center gap-1 border border-border rounded-sm hover:border-signal/40 hover:text-signal disabled:opacity-40 disabled:hover:border-border disabled:hover:text-muted-foreground"
               >
@@ -830,18 +908,32 @@ export default function RunsPage() {
   );
 }
 
-function fmtDuration(startedAt?: string, finishedAt?: string): string {
+export default function RunsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="panel">
+          <TableSkeleton rows={8} cols={7} />
+        </div>
+      }
+    >
+      <RunsPageContent />
+    </Suspense>
+  );
+}
+
+function fmtDuration(startedAt?: string, finishedAt?: string, nowMs = Date.now()): string {
   if (!startedAt) return '—';
   const start = new Date(startedAt).getTime();
-  const end = finishedAt ? new Date(finishedAt).getTime() : Date.now();
-  const s = Math.floor((end - start) / 1000);
+  const end = finishedAt ? new Date(finishedAt).getTime() : nowMs;
+  const s = Math.max(0, Math.floor((end - start) / 1000));
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
-function timeAgo(iso: string): string {
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+function timeAgo(iso: string, nowMs = Date.now()): string {
+  const s = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 1000));
   if (s < 60) return `${s}s ago`;
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;

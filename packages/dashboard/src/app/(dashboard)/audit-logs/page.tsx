@@ -1,8 +1,9 @@
 'use client';
 
 import { Suspense, useCallback, useEffect, useState } from 'react';
-import { Loader2, RefreshCw, ScrollText, Search, X } from 'lucide-react';
+import { RefreshCw, ScrollText, Search, X } from 'lucide-react';
 import { Pagination } from '@/components/pagination';
+import { TableSkeleton } from '@/components/ui/skeleton';
 import { listAuditLogs, type AuditLogEntry } from '@/lib/api';
 import { PAGE_SIZE } from '@/lib/constants';
 import { usePageParam } from '@/lib/use-page-param';
@@ -133,8 +134,8 @@ function AuditLogsContent() {
       </div>
 
       {loading ? (
-        <div className="grid place-items-center py-24">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+        <div className="panel">
+          <TableSkeleton rows={8} cols={5} />
         </div>
       ) : items.length === 0 ? (
         <div className="panel grid-bg p-16 text-center">
@@ -234,8 +235,8 @@ export default function AuditLogsPage() {
   return (
     <Suspense
       fallback={
-        <div className="grid place-items-center py-24">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+        <div className="panel">
+          <TableSkeleton rows={8} cols={5} />
         </div>
       }
     >

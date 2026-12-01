@@ -4,8 +4,17 @@ import { useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   Ban,
+  BookmarkPlus,
+  Code2,
+  Copy,
+  Eye,
+  Maximize2,
+  Minimize2,
+  Table2,
+  WrapText,
   Boxes,
   Clock,
   Database,
@@ -20,11 +29,13 @@ import {
 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { CostAnalysisCard } from '@/components/cost-analysis-card';
+import { downloadDatasetItems, RowInspectorDrawer } from '@/components/dataset-inspector';
 import { RunRamUsage } from '@/components/run-ram-usage';
 import { StatusChip } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
 import {
   abortRun,
+  createTask,
   rerunRun,
   downloadAsBlob,
   getActor,
@@ -92,9 +103,27 @@ function RunDetail() {
 
   const [wsConnected, setWsConnected] = useState(false);
   const wsConnectedRef = useRef(false);
-  const [logLevelFilter, setLogLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>('ALL');
+  const [logLevelFilter, setLogLevelFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>(
+    'ALL'
+  );
   const [logSearch, setLogSearch] = useState('');
+  const [followLogs, setFollowLogs] = useState(true);
+  const [wrapLines, setWrapLines] = useState(true);
+  const [consoleFullscreen, setConsoleFullscreen] = useState(false);
 
+  // Input → Save as Task mini-form
+  const [showSaveTask, setShowSaveTask] = useState(false);
+  const [taskNameDraft, setTaskNameDraft] = useState('');
+  const [savingTask, setSavingTask] = useState(false);
+
+  // Output view mode & row inspector drawer
+  const [outputViewMode, setOutputViewMode] = useState<'table' | 'json'>('table');
+  const [inspectedOutputRow, setInspectedOutputRow] = useState<{
+    item: unknown;
+    rowNumber: number;
+  } | null>(null);
+
+  const logScrollRef = useRef<HTMLDivElement>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
   const firstErrorRef = useRef<HTMLDivElement>(null);
 
@@ -179,7 +208,11 @@ function RunDetail() {
       if (closed) return;
       try {
         const payload = JSON.parse(String(event.data)) as
-          | { type: 'snapshot'; items: { timestamp: string; level: string; message: string }[]; total: number }
+          | {
+              type: 'snapshot';
+              items: { timestamp: string; level: string; message: string }[];
+              total: number;
+            }
           | { type: 'log'; entry: { timestamp: string; level: string; message: string } };
         if (payload.type === 'snapshot' && Array.isArray(payload.items)) {
           setLogs(payload.items.slice(-1000));
@@ -210,11 +243,24 @@ function RunDetail() {
       closed = true;
       wsConnectedRef.current = false;
       setWsConnected(false);
-      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      if (
+        socket &&
+        (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+      ) {
         socket.close();
       }
     };
   }, [id, isRunLive]);
+
+  // Exit fullscreen console on Escape
+  useEffect(() => {
+    if (!consoleFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConsoleFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [consoleFullscreen]);
 
   // Reset run-scoped lazy state when navigating to a different run.
   useEffect(() => {
@@ -224,6 +270,9 @@ function RunDetail() {
     setDeliveriesByWebhook({});
     setLogLevelFilter('ALL');
     setLogSearch('');
+    setFollowLogs(true);
+    setShowSaveTask(false);
+    setInspectedOutputRow(null);
   }, [id]);
 
   // Resolve the actor lazily once we know which one this run targeted.
@@ -323,7 +372,11 @@ function RunDetail() {
       if (logLevelFilter === 'WARN' && lvl !== 'WARN' && lvl !== 'WARNING') return false;
       if (logLevelFilter === 'INFO' && lvl !== 'INFO') return false;
       if (logLevelFilter === 'DEBUG' && lvl !== 'DEBUG') return false;
-      if (needle && !l.message.toLowerCase().includes(needle) && !lvl.toLowerCase().includes(needle)) {
+      if (
+        needle &&
+        !l.message.toLowerCase().includes(needle) &&
+        !lvl.toLowerCase().includes(needle)
+      ) {
         return false;
       }
       return true;
@@ -339,10 +392,11 @@ function RunDetail() {
     [filteredLogs]
   );
 
-  // Auto-scroll log tail when live and not actively filtering/searching
+  // Auto-scroll log tail only while followLogs is enabled and no active filter/search
   useEffect(() => {
     if (
       tab === 'logs' &&
+      followLogs &&
       run &&
       !TERMINAL.has(run.status) &&
       logLevelFilter === 'ALL' &&
@@ -350,7 +404,57 @@ function RunDetail() {
     ) {
       logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logs, tab, run, logLevelFilter, logSearch]);
+  }, [logs, tab, followLogs, run, logLevelFilter, logSearch]);
+
+  function handleLogScroll() {
+    const el = logScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom > 48) {
+      if (followLogs) setFollowLogs(false);
+    } else if (!followLogs) {
+      setFollowLogs(true);
+    }
+  }
+
+  async function handleCopyVisibleLogs() {
+    if (filteredLogs.length === 0) return;
+    const text = filteredLogs.map((l) => `${l.timestamp} [${l.level}] ${l.message}`).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success(
+        `Copied ${filteredLogs.length} log line${filteredLogs.length === 1 ? '' : 's'}`
+      );
+    } catch {
+      toast.error('Could not copy logs to clipboard');
+    }
+  }
+
+  async function handleSaveAsTask(e: React.FormEvent) {
+    e.preventDefault();
+    if (!run || !taskNameDraft.trim() || savingTask) return;
+    setSavingTask(true);
+    try {
+      const created = await createTask({
+        actId: run.actId,
+        name: taskNameDraft.trim(),
+        input: input ?? {},
+        options: {
+          ...(run.options?.memoryMbytes ? { memoryMbytes: run.options.memoryMbytes } : {}),
+          ...(run.options?.timeoutSecs ? { timeoutSecs: run.options.timeoutSecs } : {}),
+        },
+      });
+      setShowSaveTask(false);
+      setTaskNameDraft('');
+      toast.success(`Saved task "${created.name}"`, {
+        description: 'Available now under Run → Tasks.',
+      });
+    } catch (err) {
+      toast.error('Failed to save task', { description: (err as Error).message });
+    } finally {
+      setSavingTask(false);
+    }
+  }
 
   async function handleAbort() {
     const isQueued = run?.status === 'READY';
@@ -580,29 +684,57 @@ function RunDetail() {
           )}
         </aside>
 
-        <section className="panel md:col-span-3 flex flex-col h-[640px] overflow-hidden">
-          <div className="flex border-b border-border bg-secondary/40">
-            {tabs.map((t) => {
-              const Icon = t.icon;
-              const isActive = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  className={cn(
-                    'inline-flex items-center gap-2 px-4 h-10 text-[12px] font-mono uppercase tracking-wider transition-colors -mb-px border-b',
-                    isActive
-                      ? 'text-signal border-signal'
-                      : 'text-muted-foreground border-transparent hover:text-foreground'
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {t.label}
-                  {t.id === 'logs' && isLive && <span className="live-dot ml-1" />}
-                </button>
-              );
-            })}
+        <section
+          className={cn(
+            'panel flex flex-col overflow-hidden',
+            consoleFullscreen
+              ? 'fixed inset-3 sm:inset-5 z-50 h-auto shadow-2xl bg-card'
+              : 'md:col-span-3 h-[640px]'
+          )}
+        >
+          <div className="flex items-center justify-between border-b border-border bg-secondary/40 pr-2">
+            <div className="flex items-center overflow-x-auto">
+              {tabs.map((t) => {
+                const Icon = t.icon;
+                const isActive = tab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTab(t.id)}
+                    className={cn(
+                      'inline-flex items-center gap-2 px-4 h-10 text-[12px] font-mono uppercase tracking-wider transition-colors -mb-px border-b',
+                      isActive
+                        ? 'text-signal border-signal'
+                        : 'text-muted-foreground border-transparent hover:text-foreground'
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {t.label}
+                    {t.id === 'logs' && isLive && <span className="live-dot ml-1" />}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setConsoleFullscreen((v) => !v)}
+              title={consoleFullscreen ? 'Exit fullscreen (ESC)' : 'Expand console fullscreen'}
+              aria-label={consoleFullscreen ? 'Exit fullscreen' : 'Expand console fullscreen'}
+              className="h-7 px-2 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground border border-transparent hover:border-border rounded-sm shrink-0"
+            >
+              {consoleFullscreen ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">exit</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">expand</span>
+                </>
+              )}
+            </button>
           </div>
 
           <div className="flex-1 overflow-hidden relative">
@@ -676,10 +808,16 @@ function RunDetail() {
                         if (logLevelFilter !== 'ALL' && logLevelFilter !== 'ERROR') {
                           setLogLevelFilter('ALL');
                           setTimeout(() => {
-                            firstErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            firstErrorRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'center',
+                            });
                           }, 50);
                         } else {
-                          firstErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          firstErrorRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'center',
+                          });
                         }
                       }}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-fail/50 text-fail hover:bg-fail/10 tracking-wider uppercase"
@@ -698,7 +836,11 @@ function RunDetail() {
                             ? 'border-ok/40 text-ok bg-ok/10'
                             : 'border-border text-muted-foreground'
                         )}
-                        title={wsConnected ? 'Streaming live over WebSocket' : 'Falling back to HTTP polling'}
+                        title={
+                          wsConnected
+                            ? 'Streaming live over WebSocket'
+                            : 'Falling back to HTTP polling'
+                        }
                       >
                         <span
                           className={cn(
@@ -718,6 +860,59 @@ function RunDetail() {
                             : `${logTotal.toLocaleString()} lines`}
                       </span>
                     )}
+                    {isLive && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFollowLogs((v) => {
+                            const next = !v;
+                            if (next) {
+                              setTimeout(
+                                () => logsEndRef.current?.scrollIntoView({ behavior: 'smooth' }),
+                                20
+                              );
+                            }
+                            return next;
+                          });
+                        }}
+                        title={
+                          followLogs
+                            ? 'Auto-scroll enabled (click to pause)'
+                            : 'Auto-scroll paused (click to follow)'
+                        }
+                        className={cn(
+                          'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[9px] uppercase transition-colors',
+                          followLogs
+                            ? 'border-signal/50 text-signal bg-signal/10'
+                            : 'border-border text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        <ArrowDown className="h-2.5 w-2.5" /> {followLogs ? 'follow' : 'paused'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setWrapLines((w) => !w)}
+                      title={wrapLines ? 'Disable line wrap' : 'Enable line wrap'}
+                      className={cn(
+                        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[9px] uppercase transition-colors',
+                        wrapLines
+                          ? 'border-border text-foreground bg-secondary/60'
+                          : 'border-border/60 text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      <WrapText className="h-2.5 w-2.5" /> wrap
+                    </button>
+                    {filteredLogs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyVisibleLogs()}
+                        title="Copy visible log lines"
+                        className="inline-flex items-center gap-1 hover:text-signal"
+                      >
+                        <Copy className="h-3 w-3" /> copy
+                      </button>
+                    )}
                     {logTotal > 0 && (
                       <button
                         type="button"
@@ -733,14 +928,18 @@ function RunDetail() {
                         }}
                         className="inline-flex items-center gap-1 hover:text-signal"
                       >
-                        view raw ↗
+                        raw ↗
                       </button>
                     )}
                   </div>
                 </div>
 
                 {/* Scrollable log output */}
-                <div className="flex-1 overflow-auto p-4 font-mono text-[11px]">
+                <div
+                  ref={logScrollRef}
+                  onScroll={handleLogScroll}
+                  className="flex-1 overflow-auto p-4 font-mono text-[11px] relative"
+                >
                   {logs.length === 0 ? (
                     <div className="h-full grid place-items-center text-muted-foreground/60">
                       [ NO LOG OUTPUT ]
@@ -779,7 +978,10 @@ function RunDetail() {
                             <span className="text-muted-foreground/60 shrink-0 w-[80px] tnum">
                               {(() => {
                                 try {
-                                  return new Date(log.timestamp).toISOString().split('T')[1].slice(0, 8);
+                                  return new Date(log.timestamp)
+                                    .toISOString()
+                                    .split('T')[1]
+                                    .slice(0, 8);
                                 } catch {
                                   return '--:--:--';
                                 }
@@ -796,7 +998,12 @@ function RunDetail() {
                             >
                               {log.level}
                             </span>
-                            <span className="text-foreground whitespace-pre-wrap break-all">
+                            <span
+                              className={cn(
+                                'text-foreground',
+                                wrapLines ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
+                              )}
+                            >
                               {log.message}
                             </span>
                           </div>
@@ -806,6 +1013,18 @@ function RunDetail() {
                     </div>
                   )}
                 </div>
+                {!followLogs && filteredLogs.length > 10 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFollowLogs(true);
+                      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    className="absolute bottom-3 right-4 z-10 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-sm bg-card border border-signal/60 text-signal shadow-lg font-mono text-[10px] uppercase tracking-wider hover:bg-signal hover:text-background transition-colors"
+                  >
+                    <ArrowDown className="h-3 w-3" /> jump to bottom
+                  </button>
+                )}
               </div>
             )}
 
@@ -815,24 +1034,72 @@ function RunDetail() {
                   <div className="h-full grid place-items-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
                   </div>
-                ) : input && Object.keys(input as object).length > 0 ? (
+                ) : input && Object.keys(input).length > 0 ? (
                   // Wrap the pre in a relative container so the copy button
                   // can sit in the top-right corner regardless of content
                   // length. Pretty-printed JSON is stored once and reused
                   // for both display and copy — keeps the visible text and
                   // clipboard payload byte-identical.
-                  <div className="relative">
-                    <pre className="font-mono text-[12px] text-foreground whitespace-pre-wrap p-4 pr-20 border border-border rounded-sm bg-background/60">
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="eyebrow">RUN INPUT PAYLOAD</p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!showSaveTask) {
+                              const base = (actor?.name || 'actor').replace(/[^a-zA-Z0-9_-]/g, '-');
+                              setTaskNameDraft(`${base}-${run.id.slice(0, 6)}`);
+                            }
+                            setShowSaveTask((v) => !v);
+                          }}
+                          className="h-7 px-2.5 inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider border border-signal/50 text-signal hover:bg-signal/10 rounded-sm"
+                        >
+                          <BookmarkPlus className="h-3 w-3" /> save as task
+                        </button>
+                        <CopyButton
+                          value={JSON.stringify(input, null, 2)}
+                          label="Input JSON"
+                          variant="button"
+                          title="Copy run input as pretty-printed JSON"
+                        />
+                      </div>
+                    </div>
+
+                    {showSaveTask && (
+                      <form
+                        onSubmit={(e) => void handleSaveAsTask(e)}
+                        className="p-3 border border-signal/40 bg-signal/5 rounded-sm flex flex-wrap items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          required
+                          autoFocus
+                          value={taskNameDraft}
+                          onChange={(e) => setTaskNameDraft(e.target.value)}
+                          placeholder="Task identifier (e.g. daily-us-scrape)"
+                          className="flex-1 min-w-[180px] h-7 px-2.5 bg-input border border-border rounded-sm font-mono text-[11px] text-foreground focus:outline-none focus:border-signal"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingTask || !taskNameDraft.trim()}
+                          className="h-7 px-3 font-mono text-[10px] uppercase tracking-wider bg-signal text-background rounded-sm hover:brightness-110 disabled:opacity-50"
+                        >
+                          {savingTask ? 'saving…' : 'save preset'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowSaveTask(false)}
+                          className="h-7 px-2 font-mono text-[10px] uppercase tracking-wider border border-border text-muted-foreground hover:text-foreground rounded-sm"
+                        >
+                          cancel
+                        </button>
+                      </form>
+                    )}
+
+                    <pre className="font-mono text-[12px] text-foreground whitespace-pre-wrap p-4 border border-border rounded-sm bg-background/60">
                       {JSON.stringify(input, null, 2)}
                     </pre>
-                    <div className="absolute top-2 right-2">
-                      <CopyButton
-                        value={JSON.stringify(input, null, 2)}
-                        label="Input JSON"
-                        variant="button"
-                        title="Copy run input as pretty-printed JSON"
-                      />
-                    </div>
                   </div>
                 ) : (
                   <div className="h-full grid place-items-center text-center">
@@ -867,8 +1134,24 @@ function RunDetail() {
                       </p>
                     </div>
                   </div>
+                ) : outputViewMode === 'json' ? (
+                  <div className="relative p-4">
+                    <div className="absolute top-3 right-3">
+                      <CopyButton
+                        value={JSON.stringify(dataset, null, 2)}
+                        label="Output JSON"
+                        variant="button"
+                      />
+                    </div>
+                    <pre className="font-mono text-[11px] text-foreground whitespace-pre-wrap break-all pr-16">
+                      {JSON.stringify(dataset, null, 2)}
+                    </pre>
+                  </div>
                 ) : (
-                  <DatasetTable items={dataset} />
+                  <DatasetTable
+                    items={dataset}
+                    onInspect={(item, rowNumber) => setInspectedOutputRow({ item, rowNumber })}
+                  />
                 )}
               </div>
             )}
@@ -894,24 +1177,73 @@ function RunDetail() {
           </div>
 
           {tab === 'output' && run.defaultDatasetId && dataset && dataset.length > 0 && (
-            <div className="px-4 py-2 border-t border-border bg-secondary/40 flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!run.defaultDatasetId) return;
-                  void downloadAsBlob(
-                    `/v2/datasets/${run.defaultDatasetId}/items?download=1`,
-                    `dataset-${run.defaultDatasetId}.json`
-                  ).catch((err) =>
-                    toast.error('Download failed', {
-                      description: (err as Error).message,
-                    })
-                  );
-                }}
-                className="font-mono text-[10px] tracking-widest text-muted-foreground hover:text-signal uppercase"
-              >
-                ↓ download all
-              </button>
+            <div className="px-4 py-2 border-t border-border bg-secondary/40 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <div className="inline-flex items-center border border-border rounded-sm overflow-hidden font-mono text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setOutputViewMode('table')}
+                    className={cn(
+                      'h-6 px-2 inline-flex items-center gap-1 uppercase tracking-wider',
+                      outputViewMode === 'table'
+                        ? 'bg-signal/15 text-signal'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <Table2 className="h-3 w-3" /> table
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutputViewMode('json')}
+                    className={cn(
+                      'h-6 px-2 inline-flex items-center gap-1 uppercase tracking-wider border-l border-border',
+                      outputViewMode === 'json'
+                        ? 'bg-signal/15 text-signal'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <Code2 className="h-3 w-3" /> json
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadDatasetItems(dataset, 'csv', `run-${run.id.slice(0, 8)}-preview`);
+                    toast.success('Exported CSV', { description: `${dataset.length} items` });
+                  }}
+                  className="font-mono text-[10px] tracking-widest text-muted-foreground hover:text-signal uppercase"
+                >
+                  ↓ csv
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadDatasetItems(dataset, 'jsonl', `run-${run.id.slice(0, 8)}-preview`);
+                    toast.success('Exported JSONL', { description: `${dataset.length} items` });
+                  }}
+                  className="font-mono text-[10px] tracking-widest text-muted-foreground hover:text-signal uppercase"
+                >
+                  ↓ jsonl
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!run.defaultDatasetId) return;
+                    void downloadAsBlob(
+                      `/v2/datasets/${run.defaultDatasetId}/items?download=1`,
+                      `dataset-${run.defaultDatasetId}.json`
+                    ).catch((err) =>
+                      toast.error('Download failed', {
+                        description: (err as Error).message,
+                      })
+                    );
+                  }}
+                  className="font-mono text-[10px] tracking-widest text-muted-foreground hover:text-signal uppercase"
+                >
+                  ↓ download all
+                </button>
+              </div>
               <AppLink
                 href={`/datasets/${run.defaultDatasetId}`}
                 className="font-mono text-[10px] tracking-widest text-muted-foreground hover:text-foreground uppercase"
@@ -922,16 +1254,26 @@ function RunDetail() {
           )}
         </section>
       </div>
+
+      <RowInspectorDrawer
+        item={inspectedOutputRow?.item}
+        rowNumber={inspectedOutputRow?.rowNumber ?? null}
+        onClose={() => setInspectedOutputRow(null)}
+      />
     </div>
   );
 }
 
-function DatasetTable({ items }: { items: unknown[] }) {
-  // Pull keys from the first object — pragmatic; matches Apify's dataset shape conventions.
+function DatasetTable({
+  items,
+  onInspect,
+}: {
+  items: unknown[];
+  onInspect: (item: unknown, rowNumber: number) => void;
+}) {
   const sample = (items[0] ?? {}) as Record<string, unknown>;
   const keys = Object.keys(sample).slice(0, 8);
   if (keys.length === 0) {
-    // Items aren't objects — render as JSON list
     return (
       <pre className="p-4 font-mono text-[11px] text-foreground whitespace-pre-wrap">
         {JSON.stringify(items, null, 2)}
@@ -948,13 +1290,15 @@ function DatasetTable({ items }: { items: unknown[] }) {
               {k}
             </th>
           ))}
+          <th className="px-2 py-2 font-normal w-8" aria-label="Inspect" />
         </tr>
       </thead>
       <tbody>
         {items.map((it, i) => (
           <tr
             key={i}
-            className="border-b border-border/60 last:border-0 hover:bg-secondary/40 align-top"
+            onClick={() => onInspect(it, i + 1)}
+            className="border-b border-border/60 last:border-0 hover:bg-secondary/50 cursor-pointer align-top group transition-colors"
           >
             <td className="px-4 py-2 font-mono text-[10px] text-muted-foreground tnum">{i + 1}</td>
             {keys.map((k) => {
@@ -964,7 +1308,7 @@ function DatasetTable({ items }: { items: unknown[] }) {
                   ? JSON.stringify(v)
                   : v === null || v === undefined
                     ? ''
-                    : String(v as string | number | boolean | bigint);
+                    : String(v);
               return (
                 <td
                   key={k}
@@ -975,6 +1319,9 @@ function DatasetTable({ items }: { items: unknown[] }) {
                 </td>
               );
             })}
+            <td className="px-2 py-2 text-center">
+              <Eye className="h-3.5 w-3.5 text-muted-foreground/40 group-hover:text-signal inline transition-colors" />
+            </td>
           </tr>
         ))}
       </tbody>

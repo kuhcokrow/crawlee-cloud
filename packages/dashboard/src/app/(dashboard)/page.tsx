@@ -1,18 +1,28 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { ArrowUpRight, BarChart3, Hammer, ListChecks, Plus, Webhook, Zap } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
+import { TableSkeleton } from '@/components/ui/skeleton';
 import type { Actor, ActorAnalyticsItem, Run, RunsHistogramBucket } from '@/lib/api';
-import { getActorAnalytics, getActors, getDashboardStats, getRuns, getRunsHistogram } from '@/lib/api';
+import {
+  getActorAnalytics,
+  getActors,
+  getDashboardStats,
+  getRuns,
+  getRunsHistogram,
+} from '@/lib/api';
 import { FETCH_ALL_LIMIT } from '@/lib/constants';
+import { prefixPath } from '@/lib/path-prefix';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/components/ui/toast';
 
 type Stats = Awaited<ReturnType<typeof getDashboardStats>>;
 
 export default function ConsolePage() {
+  const router = useRouter();
   const toast = useToast();
   const lastRefreshError = useRef<string | null>(null);
   const lastActorsError = useRef<string | null>(null);
@@ -43,6 +53,7 @@ export default function ConsolePage() {
       failed: 0,
     }));
   });
+  const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [analyticsDays, setAnalyticsDays] = useState<1 | 7 | 30>(7);
   const [actorAnalytics, setActorAnalytics] = useState<ActorAnalyticsItem[]>([]);
@@ -118,7 +129,7 @@ export default function ConsolePage() {
         const res = await getActorAnalytics(analyticsDays, 10);
         if (alive) setActorAnalytics(res.items);
       } catch (err) {
-        console.warn("actor analytics refresh failed", err);
+        console.warn('actor analytics refresh failed', err);
       } finally {
         if (alive) setAnalyticsLoading(false);
       }
@@ -141,12 +152,15 @@ export default function ConsolePage() {
     return { buckets: histogramBuckets, max };
   }, [histogramBuckets]);
 
+  const hoveredBucket =
+    hoveredBucketIdx !== null ? (histogram.buckets[hoveredBucketIdx] ?? null) : null;
+
   const recent = runs.slice(0, 8);
 
   return (
     <div className="space-y-8">
       {/* Page header */}
-      <div className="flex items-end justify-between gap-6 pb-4 border-b border-border">
+      <div className="flex flex-wrap items-end justify-between gap-6 pb-4 border-b border-border">
         <div>
           <p className="eyebrow mb-2">CONSOLE · OVERVIEW</p>
           <h1 className="text-[28px] leading-none font-medium tracking-tight">
@@ -229,31 +243,102 @@ export default function ConsolePage() {
             </div>
           </header>
 
-          <div className="h-32 flex items-end gap-[3px]">
-            {histogram.buckets.map((b) => {
-              const h =
-                b.total === 0 ? 2 : Math.max(2, Math.round((b.total / histogram.max) * 100));
-              const failedH = b.total === 0 ? 0 : Math.round((b.failed / b.total) * 100);
-              return (
-                <div
-                  key={b.hour}
-                  title={`${formatBucketHour(b.hour)} — ${b.total} runs (${b.failed} failed)`}
-                  className="flex-1 h-full flex flex-col-reverse min-w-0 group"
-                >
-                  <div
-                    style={{ height: `${h}%` }}
-                    className="bg-ok/30 group-hover:bg-ok/60 transition-colors relative"
-                  >
-                    {failedH > 0 && (
-                      <div
-                        style={{ height: `${failedH}%` }}
-                        className="absolute inset-x-0 top-0 bg-fail/70"
-                      />
-                    )}
-                  </div>
+          <div className="relative" onMouseLeave={() => setHoveredBucketIdx(null)}>
+            {hoveredBucket && hoveredBucketIdx !== null && (
+              <div
+                style={{
+                  left: `${Math.min(
+                    82,
+                    Math.max(18, ((hoveredBucketIdx + 0.5) / histogram.buckets.length) * 100)
+                  )}%`,
+                }}
+                className="pointer-events-none absolute -top-2 -translate-x-1/2 -translate-y-full z-20 min-w-[184px] rounded-sm border border-border bg-card/95 backdrop-blur px-3 py-2 shadow-lg font-mono text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-3 text-[10px] tracking-wider pb-1 border-b border-border/70">
+                  <span className="text-foreground">{formatBucketWindow(hoveredBucket.hour)}</span>
+                  <span className="text-muted-foreground">
+                    {formatBucketHour(hoveredBucket.hour)}
+                  </span>
                 </div>
-              );
-            })}
+                <div className="mt-1.5 flex items-center justify-between gap-3 tnum">
+                  <span className="text-muted-foreground">Total</span>
+                  <span className="text-foreground font-medium">
+                    {hoveredBucket.total.toLocaleString()}
+                  </span>
+                </div>
+                {hoveredBucket.total > 0 ? (
+                  <>
+                    <div className="mt-0.5 flex items-center justify-between gap-3 tnum">
+                      <span className="text-ok">OK</span>
+                      <span className="text-ok">
+                        {(hoveredBucket.total - hoveredBucket.failed).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between gap-3 tnum">
+                      <span className="text-fail">Failed</span>
+                      <span className="text-fail">{hoveredBucket.failed.toLocaleString()}</span>
+                    </div>
+                    <div className="mt-1 pt-1 border-t border-border/60 flex items-center justify-between gap-3 text-[10px]">
+                      <span className="text-muted-foreground tnum">
+                        {Math.round(
+                          ((hoveredBucket.total - hoveredBucket.failed) / hoveredBucket.total) * 100
+                        )}
+                        % ok
+                      </span>
+                      <span className="text-signal">click → runs</span>
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-1 text-[10px] text-muted-foreground">No runs in this hour</p>
+                )}
+              </div>
+            )}
+
+            <div className="h-32 flex items-end gap-[3px]">
+              {histogram.buckets.map((b, idx) => {
+                const h =
+                  b.total === 0 ? 2 : Math.max(2, Math.round((b.total / histogram.max) * 100));
+                const failedH = b.total === 0 ? 0 : Math.round((b.failed / b.total) * 100);
+                const isHovered = hoveredBucketIdx === idx;
+                return (
+                  <button
+                    key={b.hour}
+                    type="button"
+                    aria-label={`${formatBucketWindow(b.hour)}: ${b.total} runs, ${b.failed} failed`}
+                    onMouseEnter={() => setHoveredBucketIdx(idx)}
+                    onFocus={() => setHoveredBucketIdx(idx)}
+                    onBlur={() => setHoveredBucketIdx((cur) => (cur === idx ? null : cur))}
+                    onClick={() => {
+                      if (b.total === 0) return;
+                      const dest =
+                        b.failed > 0 && b.failed === b.total ? '/runs?status=failed' : '/runs';
+                      router.push(prefixPath(dest));
+                    }}
+                    className={cn(
+                      'flex-1 h-full flex flex-col-reverse min-w-0 group focus:outline-none',
+                      b.total > 0 ? 'cursor-pointer' : 'cursor-default'
+                    )}
+                  >
+                    <div
+                      style={{ height: `${h}%` }}
+                      className={cn(
+                        'transition-colors relative w-full',
+                        isHovered
+                          ? 'bg-ok/65 ring-1 ring-signal/40'
+                          : 'bg-ok/30 group-hover:bg-ok/60'
+                      )}
+                    >
+                      {failedH > 0 && (
+                        <div
+                          style={{ height: `${failedH}%` }}
+                          className="absolute inset-x-0 top-0 bg-fail/75"
+                        />
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <div className="flex justify-between mt-2 font-mono text-[9px] tracking-wider text-muted-foreground">
             <span>−24H</span>
@@ -269,7 +354,12 @@ export default function ConsolePage() {
           <p className="eyebrow mb-4">QUICK · ACTIONS</p>
           <ul className="space-y-1.5">
             <QuickAction href="/actors/new" icon={Plus} label="New actor" hint="define & deploy" />
-            <QuickAction href="/tasks" icon={ListChecks} label="Actor tasks" hint="saved input presets" />
+            <QuickAction
+              href="/tasks"
+              icon={ListChecks}
+              label="Actor tasks"
+              hint="saved input presets"
+            />
             <QuickAction href="/builds" icon={Hammer} label="Recent builds" hint="image · digest" />
             <QuickAction
               href="/webhooks"
@@ -303,26 +393,24 @@ export default function ConsolePage() {
                 type="button"
                 onClick={() => setAnalyticsDays(d)}
                 className={cn(
-                  "px-2 py-1 rounded-sm border tracking-wider transition-colors",
+                  'px-2 py-1 rounded-sm border tracking-wider transition-colors',
                   analyticsDays === d
-                    ? "border-signal/60 bg-signal/15 text-signal"
-                    : "border-border text-muted-foreground hover:text-foreground"
+                    ? 'border-signal/60 bg-signal/15 text-signal'
+                    : 'border-border text-muted-foreground hover:text-foreground'
                 )}
               >
-                {d === 1 ? "24H" : `${d}D`}
+                {d === 1 ? '24H' : `${d}D`}
               </button>
             ))}
           </div>
         </header>
 
         {analyticsLoading && actorAnalytics.length === 0 ? (
-          <div className="p-10 text-center font-mono text-[11px] text-muted-foreground">
-            [ LOADING ANALYTICS… ]
-          </div>
+          <TableSkeleton rows={4} cols={7} />
         ) : actorAnalytics.length === 0 ? (
           <div className="grid-bg p-10 text-center">
             <p className="font-mono text-[11px] tracking-wider text-muted-foreground">
-              [ NO RUNS IN LAST {analyticsDays === 1 ? "24H" : `${analyticsDays} DAYS`} ]
+              [ NO RUNS IN LAST {analyticsDays === 1 ? '24H' : `${analyticsDays} DAYS`} ]
             </p>
           </div>
         ) : (
@@ -344,20 +432,20 @@ export default function ConsolePage() {
                   const rate = item.successRatePct;
                   const rateTone =
                     rate === null
-                      ? "text-muted-foreground"
+                      ? 'text-muted-foreground'
                       : rate >= 90
-                        ? "text-ok"
+                        ? 'text-ok'
                         : rate >= 70
-                          ? "text-warn"
-                          : "text-fail";
+                          ? 'text-warn'
+                          : 'text-fail';
                   const barTone =
                     rate === null
-                      ? "bg-muted-foreground/30"
+                      ? 'bg-muted-foreground/30'
                       : rate >= 90
-                        ? "bg-ok"
+                        ? 'bg-ok'
                         : rate >= 70
-                          ? "bg-warn"
-                          : "bg-fail";
+                          ? 'bg-warn'
+                          : 'bg-fail';
                   return (
                     <tr
                       key={item.actorId}
@@ -389,12 +477,14 @@ export default function ConsolePage() {
                         <div className="flex items-center gap-2 min-w-[110px]">
                           <div className="w-16 h-1.5 bg-secondary rounded-full overflow-hidden">
                             <div
-                              className={cn("h-full rounded-full", barTone)}
-                              style={{ width: `${rate !== null ? Math.max(2, Math.min(100, rate)) : 0}%` }}
+                              className={cn('h-full rounded-full', barTone)}
+                              style={{
+                                width: `${rate !== null ? Math.max(2, Math.min(100, rate)) : 0}%`,
+                              }}
                             />
                           </div>
-                          <span className={cn("font-mono text-[11px] tnum", rateTone)}>
-                            {rate !== null ? `${rate.toFixed(1)}%` : "—"}
+                          <span className={cn('font-mono text-[11px] tnum', rateTone)}>
+                            {rate !== null ? `${rate.toFixed(1)}%` : '—'}
                           </span>
                         </div>
                       </td>
@@ -404,7 +494,7 @@ export default function ConsolePage() {
                       <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
                         {item.maxPeakMemoryMb !== null
                           ? `${item.avgPeakMemoryMb ?? item.maxPeakMemoryMb} / ${item.maxPeakMemoryMb} MB`
-                          : "—"}
+                          : '—'}
                       </td>
                       <td className="px-4 py-3 font-mono text-[11px] text-foreground tnum text-right whitespace-nowrap">
                         {item.totalItems.toLocaleString()}
@@ -436,7 +526,9 @@ export default function ConsolePage() {
           </AppLink>
         </header>
 
-        {recent.length === 0 ? (
+        {loading && recent.length === 0 ? (
+          <TableSkeleton rows={5} cols={4} />
+        ) : recent.length === 0 ? (
           <div className="grid-bg p-12 text-center">
             <p className="font-mono text-[11px] tracking-wider text-muted-foreground">
               [ NO RUNS YET ]
@@ -447,56 +539,58 @@ export default function ConsolePage() {
             </p>
           </div>
         ) : (
-          <table className="w-full text-[13px]">
-            <thead>
-              <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
-                <th className="px-5 py-2 font-normal">Run ID</th>
-                <th className="px-5 py-2 font-normal">Actor</th>
-                <th className="px-5 py-2 font-normal">Status</th>
-                <th className="px-5 py-2 font-normal text-right">Started</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recent.map((run) => (
-                <tr
-                  key={run.id}
-                  className="border-b border-border/60 last:border-0 hover:bg-secondary/40 transition-colors"
-                >
-                  <td className="px-5 py-3 font-mono">
-                    <AppLink
-                      href={`/runs/${run.id}`}
-                      className="text-foreground hover:text-signal transition-colors"
-                    >
-                      {run.id.slice(0, 12)}
-                    </AppLink>
-                  </td>
-                  <td className="px-5 py-3">
-                    {(() => {
-                      const actor = actorsById[run.actId];
-                      return actor ? (
-                        <AppLink
-                          href={`/actors/${actor.name}`}
-                          className="text-foreground hover:text-signal text-[13px]"
-                        >
-                          {actor.title || actor.name}
-                        </AppLink>
-                      ) : (
-                        <span className="text-muted-foreground/50 italic text-[12px]">
-                          deleted actor
-                        </span>
-                      );
-                    })()}
-                  </td>
-                  <td className="px-5 py-3">
-                    <StatusChip status={run.status} />
-                  </td>
-                  <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                    {timeAgo(run.createdAt)}
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
+                  <th className="px-5 py-2 font-normal">Run ID</th>
+                  <th className="px-5 py-2 font-normal">Actor</th>
+                  <th className="px-5 py-2 font-normal">Status</th>
+                  <th className="px-5 py-2 font-normal text-right">Started</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {recent.map((run) => (
+                  <tr
+                    key={run.id}
+                    className="border-b border-border/60 last:border-0 hover:bg-secondary/40 transition-colors"
+                  >
+                    <td className="px-5 py-3 font-mono whitespace-nowrap">
+                      <AppLink
+                        href={`/runs/${run.id}`}
+                        className="text-foreground hover:text-signal transition-colors"
+                      >
+                        {run.id.slice(0, 12)}
+                      </AppLink>
+                    </td>
+                    <td className="px-5 py-3 whitespace-nowrap">
+                      {(() => {
+                        const actor = actorsById[run.actId];
+                        return actor ? (
+                          <AppLink
+                            href={`/actors/${actor.name}`}
+                            className="text-foreground hover:text-signal text-[13px]"
+                          >
+                            {actor.title || actor.name}
+                          </AppLink>
+                        ) : (
+                          <span className="text-muted-foreground/50 italic text-[12px]">
+                            deleted actor
+                          </span>
+                        );
+                      })()}
+                    </td>
+                    <td className="px-5 py-3 whitespace-nowrap">
+                      <StatusChip status={run.status} />
+                    </td>
+                    <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                      {timeAgo(run.createdAt)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
     </div>
@@ -586,6 +680,13 @@ function formatBucketHour(iso: string): string {
   return `${hours}h ago`;
 }
 
+function formatBucketWindow(iso: string): string {
+  const start = new Date(iso);
+  const end = new Date(start.getTime() + 3600_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(start.getHours())}:00–${pad(end.getHours())}:00`;
+}
+
 function timeAgo(iso: string): string {
   const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
   if (s < 60) return `${s}s ago`;
@@ -595,7 +696,7 @@ function timeAgo(iso: string): string {
 }
 
 function formatDurationSecs(secs: number | null): string {
-  if (secs === null || !Number.isFinite(secs)) return "—";
+  if (secs === null || !Number.isFinite(secs)) return '—';
   if (secs < 60) return `${secs.toFixed(1)}s`;
   const m = Math.floor(secs / 60);
   const rem = Math.round(secs % 60);

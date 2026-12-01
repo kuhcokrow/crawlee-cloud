@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
+import type React from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Building2,
@@ -16,8 +17,15 @@ import { useWorkspace } from '@/lib/workspace-context';
 import { createOrganization } from '@/lib/api';
 import { prefixPath } from '@/lib/path-prefix';
 import { useToast } from '@/components/ui/toast';
+import { cn } from '@/lib/utils';
 
-export function WorkspaceSwitcher() {
+export function WorkspaceSwitcher({
+  compact = false,
+  onSwitched,
+}: {
+  compact?: boolean;
+  onSwitched?: () => void;
+}) {
   const { activeOrgId, activeOrg, organizations, setActiveOrgId, refreshOrganizations } =
     useWorkspace();
   const router = useRouter();
@@ -38,9 +46,19 @@ export function WorkspaceSwitcher() {
         setIsOpen(false);
       }
     }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        if (showCreateModal && !isSubmitting) setShowCreateModal(false);
+        else if (isOpen) setIsOpen(false);
+      }
+    }
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, showCreateModal, isSubmitting]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -63,8 +81,7 @@ export function WorkspaceSwitcher() {
       toast.success('Team created', {
         description: `Switched to ${newOrg.name}`,
       });
-      // Reload page to reflect new workspace state
-      window.location.reload();
+      onSwitched?.();
     } catch (err) {
       toast.error('Failed to create team', {
         description: err instanceof Error ? err.message : 'Unknown error',
@@ -75,46 +92,65 @@ export function WorkspaceSwitcher() {
   }
 
   function handleSwitch(orgId: string | null) {
-    setActiveOrgId(orgId);
     setIsOpen(false);
+    if (orgId === activeOrgId) return;
+    setActiveOrgId(orgId);
     toast.info('Workspace switched', {
       description: orgId
-        ? `Switched to ${organizations.find((o) => o.id === orgId)?.name}`
+        ? `Switched to ${organizations.find((o) => o.id === orgId)?.name ?? 'team workspace'}`
         : 'Switched to Personal Workspace',
     });
-    window.location.reload();
+    onSwitched?.();
   }
 
+  const label = activeOrg ? activeOrg.name : 'Personal Workspace';
+
   return (
-    <div className="relative px-3 py-2 border-b border-border" ref={dropdownRef}>
+    <div
+      className={cn('relative border-b border-border', compact ? 'px-2 py-2' : 'px-3 py-2')}
+      ref={dropdownRef}
+    >
       <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
-        className="w-full flex items-center justify-between gap-2 p-2 rounded-sm border border-border bg-card hover:bg-secondary/60 transition-colors text-left font-mono"
+        title={compact ? `Workspace: ${label}` : undefined}
+        className={cn(
+          'w-full flex items-center rounded-sm border border-border bg-card hover:bg-secondary/60 transition-colors text-left font-mono',
+          compact ? 'justify-center p-1.5' : 'justify-between gap-2 p-2'
+        )}
         aria-label="Select workspace"
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className={cn('flex items-center min-w-0', !compact && 'gap-2.5')}>
           <div className="h-6 w-6 rounded-sm bg-secondary/80 flex items-center justify-center shrink-0 text-foreground">
             {activeOrg ? <Building2 className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
           </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-[12px] font-semibold text-foreground truncate leading-none">
-              {activeOrg ? activeOrg.name : 'Personal Workspace'}
-            </p>
-            <p className="text-[10px] text-muted-foreground mt-0.5 truncate uppercase tracking-wider">
-              {activeOrg ? `${activeOrg.member_role || 'member'} · team` : 'Personal Account'}
-            </p>
-          </div>
+          {!compact && (
+            <div className="min-w-0 flex-1">
+              <p className="text-[12px] font-semibold text-foreground truncate leading-none">
+                {label}
+              </p>
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate uppercase tracking-wider">
+                {activeOrg ? `${activeOrg.member_role || 'member'} · team` : 'Personal Account'}
+              </p>
+            </div>
+          )}
         </div>
-        <ChevronsUpDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+        {!compact && <ChevronsUpDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />}
       </button>
 
       {isOpen && (
-        <div className="absolute left-3 right-3 top-full mt-1.5 z-50 rounded-sm border border-border bg-card text-card-foreground shadow-2xl py-1 font-mono text-[12px] animate-in fade-in-0 zoom-in-95">
+        <div
+          className={cn(
+            'absolute top-full mt-1.5 z-50 rounded-sm border border-border bg-card text-card-foreground shadow-2xl py-1 font-mono text-[12px] animate-in fade-in-0 zoom-in-95',
+            compact ? 'left-2 w-60' : 'left-3 right-3'
+          )}
+        >
           <div className="max-h-72 overflow-y-auto">
             <div className="px-2.5 py-1 text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">
               Personal
             </div>
             <button
+              type="button"
               onClick={() => handleSwitch(null)}
               className="w-full flex items-center justify-between px-2.5 py-1.5 hover:bg-secondary/60 text-foreground text-left transition-colors"
             >
@@ -129,11 +165,12 @@ export function WorkspaceSwitcher() {
               <>
                 <div className="my-1 border-t border-border" />
                 <div className="px-2.5 py-1 text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">
-                  Teams & Organizations ({organizations.length})
+                  Teams &amp; Organizations ({organizations.length})
                 </div>
                 {organizations.map((org) => (
                   <button
                     key={org.id}
+                    type="button"
                     onClick={() => handleSwitch(org.id)}
                     className="w-full flex items-center justify-between px-2.5 py-1.5 hover:bg-secondary/60 text-foreground text-left transition-colors"
                   >
@@ -158,6 +195,7 @@ export function WorkspaceSwitcher() {
           <div className="my-1 border-t border-border" />
 
           <button
+            type="button"
             onClick={() => {
               setIsOpen(false);
               setShowCreateModal(true);
@@ -169,8 +207,10 @@ export function WorkspaceSwitcher() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               setIsOpen(false);
+              onSwitched?.();
               router.push(prefixPath('/teams'));
             }}
             className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-secondary/60 text-muted-foreground hover:text-foreground text-left transition-colors"
@@ -183,8 +223,18 @@ export function WorkspaceSwitcher() {
 
       {/* Create Team Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-card text-card-foreground border border-border rounded-sm shadow-2xl p-6 font-mono space-y-4 animate-in fade-in-0 zoom-in-95">
+        <div
+          className="fixed inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSubmitting) setShowCreateModal(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create New Team"
+            className="w-full max-w-md bg-card text-card-foreground border border-border rounded-sm shadow-2xl p-6 font-mono space-y-4 animate-in fade-in-0 zoom-in-95"
+          >
             <div className="flex items-center gap-2.5 text-foreground border-b border-border pb-3">
               <Building2 className="h-5 w-5 text-signal" />
               <div>
@@ -195,7 +245,7 @@ export function WorkspaceSwitcher() {
               </div>
             </div>
 
-            <form onSubmit={handleCreate} className="space-y-4">
+            <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
               <div>
                 <label className="block text-[11px] text-muted-foreground uppercase tracking-wider mb-1">
                   Team / Organization Name *
@@ -203,6 +253,7 @@ export function WorkspaceSwitcher() {
                 <input
                   type="text"
                   required
+                  autoFocus
                   placeholder="e.g. Scraper Engineering"
                   value={name}
                   onChange={(e) => setName(e.target.value)}

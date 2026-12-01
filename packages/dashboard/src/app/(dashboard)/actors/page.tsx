@@ -5,6 +5,7 @@ import { Plus, Search, Drama, Trash2 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { Badge } from '@/components/ui/badge';
 import { CopyButton } from '@/components/ui/copy-button';
+import { CardGridSkeleton } from '@/components/ui/skeleton';
 import { Pagination } from '@/components/pagination';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
@@ -110,11 +111,7 @@ export default function ActorsPage() {
       </div>
 
       {loading ? (
-        <div className="panel grid-bg p-12 text-center">
-          <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-            [ LOADING · · · ]
-          </p>
-        </div>
+        <CardGridSkeleton count={6} />
       ) : filtered.length === 0 ? (
         <div className="panel grid-bg p-16 text-center">
           <Drama className="h-6 w-6 text-muted-foreground/40 mx-auto mb-3" />

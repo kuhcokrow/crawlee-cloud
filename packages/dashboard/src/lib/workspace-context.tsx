@@ -1,6 +1,7 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import type React from 'react';
+import { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { getOrganizations, type Organization } from '@/lib/api';
 
 interface WorkspaceContextType {
@@ -8,6 +9,8 @@ interface WorkspaceContextType {
   activeOrg: Organization | null;
   organizations: Organization[];
   isLoading: boolean;
+  /** Monotonic counter incremented on workspace switch for smooth subtree remounting. */
+  workspaceVersion: number;
   setActiveOrgId: (orgId: string | null) => void;
   refreshOrganizations: () => Promise<void>;
 }
@@ -23,6 +26,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [workspaceVersion, setWorkspaceVersion] = useState<number>(0);
 
   const refreshOrganizations = useCallback(async () => {
     try {
@@ -42,13 +46,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const setActiveOrgId = useCallback((id: string | null) => {
     const val = id && id !== 'personal' ? id : null;
     setActiveOrgIdState(val);
+    setWorkspaceVersion((v) => v + 1);
     if (typeof window !== 'undefined') {
       if (val) {
         localStorage.setItem('active_org_id', val);
       } else {
         localStorage.setItem('active_org_id', 'personal');
       }
-      // Trigger a soft reload / state update
       window.dispatchEvent(new Event('workspace-changed'));
     }
   }, []);
@@ -62,6 +66,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         activeOrg,
         organizations,
         isLoading,
+        workspaceVersion,
         setActiveOrgId,
         refreshOrganizations,
       }}

@@ -6,14 +6,23 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Database,
   Download,
+  Eye,
   FileJson,
   Loader2,
+  Table2,
   Trash2,
 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
+import {
+  downloadDatasetItems,
+  RowInspectorDrawer,
+  type DatasetExportFormat,
+} from '@/components/dataset-inspector';
 import { CopyButton } from '@/components/ui/copy-button';
+import { TableSkeleton } from '@/components/ui/skeleton';
 import { prefixPath } from '@/lib/path-prefix';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
@@ -28,6 +37,7 @@ import {
   type Dataset,
   type Run,
 } from '@/lib/api';
+import { cn } from '@/lib/utils';
 
 function fmtCell(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -52,9 +62,12 @@ function DatasetDetailContent() {
   const [loading, setLoading] = useState(true);
   const [producingRun, setProducingRun] = useState<Run | null>(null);
   const [producingActor, setProducingActor] = useState<Actor | null>(null);
-  // resolvedKey tracks the page/limit pair we have data for. Loading state
-  // is derived: loading = (current request key !== resolved key). This avoids
-  // calling setState directly in an effect body (React 19 lint rule).
+  const [viewMode, setViewMode] = useState<'table' | 'json'>('table');
+  const [inspectedRow, setInspectedRow] = useState<{ item: unknown; rowNumber: number } | null>(
+    null
+  );
+
+  // resolvedKey tracks the page/limit pair we have data for.
   const requestKey = `${page}:${limit}`;
   const [resolvedKey, setResolvedKey] = useState<string | null>(null);
   const itemsLoading = resolvedKey !== requestKey;
@@ -93,8 +106,6 @@ function DatasetDetailContent() {
     getDatasetItems(id, { offset, limit })
       .then((data) => {
         if (!alive) return;
-        // The API may return scalars or arrays. Drop non-objects so the
-        // table view's keys/columns assumption holds.
         const rows = data.filter(
           (i): i is Record<string, unknown> =>
             typeof i === 'object' && i !== null && !Array.isArray(i)
@@ -111,9 +122,9 @@ function DatasetDetailContent() {
   }, [id, page, limit, dataset]);
 
   function updatePage(newPage: number) {
-    const params = new URLSearchParams(searchParams.toString());
-    params.set('page', String(newPage));
-    router.push(`?${params.toString()}`);
+    const p = new URLSearchParams(searchParams.toString());
+    p.set('page', String(newPage));
+    router.push(`?${p.toString()}`);
   }
 
   async function handleDelete() {
@@ -133,28 +144,19 @@ function DatasetDetailContent() {
     }
   }
 
-  /**
-   * Export the currently visible page as a JSON file via a browser blob.
-   * Convenient for spot-checks; bounded by `limit` so it can't blow up the
-   * browser even on huge datasets. For full-dataset export, "download all"
-   * opens the streaming endpoint in a new tab — server-side concatenation
-   * with bounded-concurrency S3 reads, never materialised in browser memory.
-   */
-  function handleDownloadPage() {
-    const blob = new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dataset-${id.slice(0, 8)}-page-${page}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success('Page exported', { description: `${items.length} items` });
+  function handleExportPage(format: DatasetExportFormat) {
+    downloadDatasetItems(items, format, `dataset-${id.slice(0, 8)}-page-${page}`);
+    toast.success(`Page exported (${format.toUpperCase()})`, {
+      description: `${items.length} items`,
+    });
   }
 
   if (loading) {
     return (
-      <div className="grid place-items-center min-h-[40vh]">
-        <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+      <div className="space-y-6 max-w-7xl">
+        <div className="panel">
+          <TableSkeleton rows={8} cols={5} />
+        </div>
       </div>
     );
   }
@@ -174,6 +176,13 @@ function DatasetDetailContent() {
   }
 
   const totalPages = Math.max(1, Math.ceil(dataset.itemCount / limit));
+  // Union of keys across the visible page (up to 12 columns) so heterogeneous records stay visible
+  const columns = Array.from(
+    items.reduce((set, row) => {
+      Object.keys(row).forEach((k) => set.add(k));
+      return set;
+    }, new Set<string>())
+  ).slice(0, 12);
 
   return (
     <div className="space-y-6 max-w-7xl">
@@ -195,16 +204,25 @@ function DatasetDetailContent() {
             <CopyButton value={dataset.id} label="Dataset ID" />
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleDownloadPage}
-            disabled={items.length === 0}
-            title="Download just this page as JSON"
-            className="h-8 px-3 inline-flex items-center gap-1.5 text-[12px] font-mono uppercase tracking-wider border border-border hover:border-signal/40 hover:text-signal rounded-sm disabled:opacity-50"
-          >
-            <Download className="h-3.5 w-3.5" /> export page
-          </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="inline-flex items-center rounded-sm border border-border overflow-hidden">
+            {(['json', 'csv', 'jsonl'] as const).map((fmt, idx) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => handleExportPage(fmt)}
+                disabled={items.length === 0}
+                title={`Export current page as ${fmt.toUpperCase()}`}
+                className={cn(
+                  'h-8 px-2.5 inline-flex items-center gap-1 text-[11px] font-mono uppercase tracking-wider text-muted-foreground hover:text-signal hover:bg-secondary/50 disabled:opacity-40 transition-colors',
+                  idx > 0 && 'border-l border-border'
+                )}
+              >
+                {idx === 0 && <Download className="h-3 w-3" />}
+                {fmt}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -267,31 +285,68 @@ function DatasetDetailContent() {
 
       {/* Data viewer */}
       <section className="panel">
-        <header className="px-5 py-3 border-b border-border flex items-center justify-between">
+        <header className="px-5 py-3 border-b border-border flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-[13px]">
             <FileJson className="h-3.5 w-3.5 text-signal" />
             <span className="text-foreground">Records</span>
             <span className="text-muted-foreground">
               · page {page} of {totalPages}
             </span>
+            {viewMode === 'table' && items.length > 0 && (
+              <span className="hidden sm:inline font-mono text-[10px] text-muted-foreground/70">
+                (click a row to inspect)
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => updatePage(page - 1)}
-              disabled={page <= 1 || itemsLoading}
-              className="h-7 w-7 grid place-items-center border border-border rounded-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => updatePage(page + 1)}
-              disabled={page >= totalPages || itemsLoading}
-              className="h-7 w-7 grid place-items-center border border-border rounded-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronRight className="h-3.5 w-3.5" />
-            </button>
+          <div className="flex items-center gap-2">
+            {/* Table / JSON view switcher */}
+            <div className="inline-flex items-center border border-border rounded-sm overflow-hidden font-mono text-[10px]">
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                className={cn(
+                  'h-7 px-2 inline-flex items-center gap-1 uppercase tracking-wider transition-colors',
+                  viewMode === 'table'
+                    ? 'bg-signal/15 text-signal'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Table2 className="h-3 w-3" /> table
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('json')}
+                className={cn(
+                  'h-7 px-2 inline-flex items-center gap-1 uppercase tracking-wider border-l border-border transition-colors',
+                  viewMode === 'json'
+                    ? 'bg-signal/15 text-signal'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Code2 className="h-3 w-3" /> json
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => updatePage(page - 1)}
+                disabled={page <= 1 || itemsLoading}
+                aria-label="Previous page"
+                className="h-7 w-7 grid place-items-center border border-border rounded-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => updatePage(page + 1)}
+                disabled={page >= totalPages || itemsLoading}
+                aria-label="Next page"
+                className="h-7 w-7 grid place-items-center border border-border rounded-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </header>
 
@@ -310,32 +365,45 @@ function DatasetDetailContent() {
                 </p>
               </div>
             </div>
+          ) : viewMode === 'json' ? (
+            <div className="relative p-4">
+              <div className="absolute top-3 right-3">
+                <CopyButton
+                  value={JSON.stringify(items, null, 2)}
+                  label="Page JSON"
+                  variant="button"
+                />
+              </div>
+              <pre className="font-mono text-[11px] text-foreground whitespace-pre-wrap break-all pr-16">
+                {JSON.stringify(items, null, 2)}
+              </pre>
+            </div>
           ) : (
             <table className="w-full text-[12px]">
               <thead className="bg-secondary/60 sticky top-0 z-10">
                 <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
                   <th className="px-4 py-2 font-normal w-12 tnum">#</th>
-                  {Object.keys(items[0] ?? {})
-                    .slice(0, 10)
-                    .map((k) => (
-                      <th key={k} className="px-4 py-2 font-normal whitespace-nowrap">
-                        {k}
-                      </th>
-                    ))}
+                  {columns.map((k) => (
+                    <th key={k} className="px-4 py-2 font-normal whitespace-nowrap">
+                      {k}
+                    </th>
+                  ))}
+                  <th className="px-2 py-2 font-normal w-8" aria-label="Inspect" />
                 </tr>
               </thead>
               <tbody>
-                {items.map((row, idx) => (
-                  <tr
-                    key={idx}
-                    className="border-b border-border/60 last:border-0 hover:bg-secondary/40 align-top"
-                  >
-                    <td className="px-4 py-2 font-mono text-[10px] text-muted-foreground tnum">
-                      {(page - 1) * limit + idx + 1}
-                    </td>
-                    {Object.keys(items[0] ?? {})
-                      .slice(0, 10)
-                      .map((k) => {
+                {items.map((row, idx) => {
+                  const rowNum = (page - 1) * limit + idx + 1;
+                  return (
+                    <tr
+                      key={idx}
+                      onClick={() => setInspectedRow({ item: row, rowNumber: rowNum })}
+                      className="border-b border-border/60 last:border-0 hover:bg-secondary/50 cursor-pointer align-top group transition-colors"
+                    >
+                      <td className="px-4 py-2 font-mono text-[10px] text-muted-foreground tnum">
+                        {rowNum}
+                      </td>
+                      {columns.map((k) => {
                         const display = fmtCell(row[k]);
                         return (
                           <td
@@ -347,8 +415,12 @@ function DatasetDetailContent() {
                           </td>
                         );
                       })}
-                  </tr>
-                ))}
+                      <td className="px-2 py-2 text-center">
+                        <Eye className="h-3.5 w-3.5 text-muted-foreground/40 group-hover:text-signal inline transition-colors" />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -359,6 +431,12 @@ function DatasetDetailContent() {
           {dataset.itemCount.toLocaleString()}
         </footer>
       </section>
+
+      <RowInspectorDrawer
+        item={inspectedRow?.item}
+        rowNumber={inspectedRow?.rowNumber ?? null}
+        onClose={() => setInspectedRow(null)}
+      />
     </div>
   );
 }

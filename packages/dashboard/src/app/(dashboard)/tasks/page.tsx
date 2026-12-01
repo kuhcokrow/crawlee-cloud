@@ -2,20 +2,11 @@
 
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import {
-  Edit3,
-  ListChecks,
-  Loader2,
-  Play,
-  Plus,
-  Save,
-  Search,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { Edit3, ListChecks, Loader2, Play, Plus, Save, Search, Trash2, X } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { Pagination } from '@/components/pagination';
 import { CopyButton } from '@/components/ui/copy-button';
+import { CardGridSkeleton } from '@/components/ui/skeleton';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
 import {
@@ -221,9 +212,7 @@ function TasksContent() {
       )}
 
       {loading ? (
-        <div className="grid place-items-center py-24">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-        </div>
+        <CardGridSkeleton count={4} columns={1} />
       ) : actors.length === 0 ? (
         <div className="panel grid-bg p-16 text-center">
           <ListChecks className="h-6 w-6 text-muted-foreground/40 mx-auto mb-3" />
@@ -564,7 +553,11 @@ function TaskForm({
           disabled={saving || Boolean(jsonError) || !name.trim() || !actId}
           className="h-8 px-3 inline-flex items-center gap-1.5 text-[12px] font-mono uppercase tracking-wider bg-signal text-background hover:brightness-110 rounded-sm disabled:opacity-50"
         >
-          {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+          {saving ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Save className="h-3.5 w-3.5" />
+          )}
           {isEdit ? 'save changes' : 'create task'}
         </button>
       </div>
@@ -573,7 +566,7 @@ function TaskForm({
 }
 
 function formatInputPreview(input: unknown): string | null {
-  if (!input || (typeof input === 'object' && Object.keys(input as object).length === 0)) {
+  if (!input || (typeof input === 'object' && Object.keys(input).length === 0)) {
     return null;
   }
   try {
@@ -586,13 +579,7 @@ function formatInputPreview(input: unknown): string | null {
 
 export default function TasksPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="grid place-items-center py-24">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-        </div>
-      }
-    >
+    <Suspense fallback={<CardGridSkeleton count={4} columns={1} />}>
       <TasksContent />
     </Suspense>
   );
