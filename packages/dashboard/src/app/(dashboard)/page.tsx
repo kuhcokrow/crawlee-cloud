@@ -16,7 +16,7 @@ import {
 } from '@/lib/api';
 import { FETCH_ALL_LIMIT } from '@/lib/constants';
 import { prefixPath } from '@/lib/path-prefix';
-import { cn } from '@/lib/utils';
+import { cn, formatBytes } from '@/lib/utils';
 import { useToast } from '@/components/ui/toast';
 
 type Stats = Awaited<ReturnType<typeof getDashboardStats>>;
@@ -34,6 +34,8 @@ export default function ConsolePage() {
     successRate: 0,
     runningCount: 0,
     failedLast24h: 0,
+    bandwidthLast24hBytes: 0,
+    totalBandwidthBytes: 0,
   });
   const [runs, setRuns] = useState<Run[]>([]);
   // Actor lookup so we can show names instead of opaque IDs in the feed.
@@ -228,7 +230,13 @@ export default function ConsolePage() {
               <p className="eyebrow">RUNS · LAST 24H</p>
               <h2 className="text-base mt-1">Hourly throughput</h2>
             </div>
-            <div className="flex items-center gap-3 font-mono text-[10px] tracking-widest text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-end gap-3 font-mono text-[10px] tracking-widest text-muted-foreground">
+              <span
+                className="px-2 py-0.5 rounded-xs border border-border bg-secondary/50 text-foreground tnum"
+                title={`All-time measured bandwidth: ${formatBytes(stats.totalBandwidthBytes)}`}
+              >
+                BW 24H: {loading ? '…' : formatBytes(stats.bandwidthLast24hBytes)}
+              </span>
               <span className="flex items-center gap-1.5">
                 {/* Legend matches the bars below — bg-ok for the
                     non-failed portion, bg-fail for the overlaid
@@ -406,7 +414,7 @@ export default function ConsolePage() {
         </header>
 
         {analyticsLoading && actorAnalytics.length === 0 ? (
-          <TableSkeleton rows={4} cols={7} />
+          <TableSkeleton rows={4} cols={8} />
         ) : actorAnalytics.length === 0 ? (
           <div className="grid-bg p-10 text-center">
             <p className="font-mono text-[11px] tracking-wider text-muted-foreground">
@@ -423,6 +431,7 @@ export default function ConsolePage() {
                   <th className="px-4 py-2 font-normal">Success rate</th>
                   <th className="px-4 py-2 font-normal text-right">Avg duration</th>
                   <th className="px-4 py-2 font-normal text-right">Peak RAM</th>
+                  <th className="px-4 py-2 font-normal text-right">Bandwidth</th>
                   <th className="px-4 py-2 font-normal text-right">Items</th>
                   <th className="px-5 py-2 font-normal text-right">Est. Apify cost</th>
                 </tr>
@@ -495,6 +504,20 @@ export default function ConsolePage() {
                         {item.maxPeakMemoryMb !== null
                           ? `${item.avgPeakMemoryMb ?? item.maxPeakMemoryMb} / ${item.maxPeakMemoryMb} MB`
                           : '—'}
+                      </td>
+                      <td
+                        className="px-4 py-3 font-mono text-[11px] text-foreground tnum text-right whitespace-nowrap"
+                        title={
+                          (item.totalBandwidthBytes ?? 0) > 0
+                            ? `↓ ${formatBytes(item.totalRxBytes ?? 0)} · ↑ ${formatBytes(item.totalTxBytes ?? 0)}`
+                            : undefined
+                        }
+                      >
+                        {(item.totalBandwidthBytes ?? 0) > 0 ? (
+                          formatBytes(item.totalBandwidthBytes)
+                        ) : (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono text-[11px] text-foreground tnum text-right whitespace-nowrap">
                         {item.totalItems.toLocaleString()}

@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useState, useId } from 'react';
-import { Cpu, Activity, TrendingUp } from 'lucide-react';
+import { Cpu, Activity, TrendingUp, ArrowDownUp } from 'lucide-react';
 import { getRunMetrics, type Run, type RunMetricsData, type RunMetricPoint } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, formatBytes } from '@/lib/utils';
 
 const TERMINAL = new Set<Run['status']>(['SUCCEEDED', 'FAILED', 'TIMED-OUT', 'ABORTED']);
 
@@ -11,6 +11,8 @@ interface RunRamUsageProps {
   runId: string;
   status: Run['status'];
   memoryLimitMbytes?: number;
+  initialNetworkRxBytes?: number | null;
+  initialNetworkTxBytes?: number | null;
   className?: string;
   compact?: boolean;
 }
@@ -19,6 +21,8 @@ export function RunRamUsage({
   runId,
   status,
   memoryLimitMbytes = 1024,
+  initialNetworkRxBytes = null,
+  initialNetworkTxBytes = null,
   className,
   compact = false,
 }: RunRamUsageProps) {
@@ -69,6 +73,17 @@ export function RunRamUsage({
       ? Math.min(100, Math.round((peakMb / limitMb) * 1000) / 10)
       : null;
 
+  const networkRxBytes =
+    metrics?.networkRxBytes ?? metrics?.current?.networkRxBytes ?? initialNetworkRxBytes ?? null;
+  const networkTxBytes =
+    metrics?.networkTxBytes ?? metrics?.current?.networkTxBytes ?? initialNetworkTxBytes ?? null;
+  const networkTotalBytes =
+    metrics?.networkTotalBytes ??
+    metrics?.current?.networkTotalBytes ??
+    (networkRxBytes !== null || networkTxBytes !== null
+      ? (networkRxBytes ?? 0) + (networkTxBytes ?? 0)
+      : null);
+
   // Percentage color thresholds
   const activePct = currentPct ?? peakPct ?? 0;
   const isHigh = activePct >= 85;
@@ -110,6 +125,25 @@ export function RunRamUsage({
         <div className="flex items-center justify-between text-[10px] font-mono text-muted-foreground/70">
           <span>Limit: {limitMb} MB</span>
           {peakMb !== null && isLive && <span>Peak: {peakMb} MB</span>}
+        </div>
+
+        {/* Network bandwidth counter */}
+        <div className="pt-2.5 mt-2 border-t border-border/50 space-y-1">
+          <div className="flex items-center justify-between font-mono text-[12px]">
+            <span className="text-muted-foreground flex items-center gap-1">
+              <ArrowDownUp className="h-3 w-3" />
+              Bandwidth
+            </span>
+            <span className="font-medium tnum text-foreground">
+              {formatBytes(networkTotalBytes)}
+            </span>
+          </div>
+          {networkTotalBytes !== null && (
+            <div className="flex items-center justify-between text-[10px] font-mono text-muted-foreground/70 tnum">
+              <span>↓ {formatBytes(networkRxBytes ?? 0)}</span>
+              <span>↑ {formatBytes(networkTxBytes ?? 0)}</span>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -156,6 +190,12 @@ export function RunRamUsage({
 
   const limitLineY = getY(limitMb);
 
+  const hoveredBandwidthBytes =
+    hoveredPoint?.networkTotalBytes ??
+    (hoveredPoint?.networkRxBytes !== undefined || hoveredPoint?.networkTxBytes !== undefined
+      ? (hoveredPoint.networkRxBytes ?? 0) + (hoveredPoint.networkTxBytes ?? 0)
+      : null);
+
   return (
     <section className={cn('panel p-5 space-y-4', className)}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border/80">
@@ -165,7 +205,7 @@ export function RunRamUsage({
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="eyebrow">MEMORY & RAM USAGE</span>
+              <span className="eyebrow">MEMORY &amp; BANDWIDTH</span>
               {isLive ? (
                 <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-xs bg-signal/15 text-signal border border-signal/30">
                   <span className="live-dot" /> LIVE MONITOR
@@ -177,13 +217,13 @@ export function RunRamUsage({
               )}
             </div>
             <p className="text-[12px] text-muted-foreground mt-0.5">
-              Working-set container RAM (page cache excluded) sampled every 1s
+              Working-set container RAM (page cache excluded) and network traffic sampled every 1s
             </p>
           </div>
         </div>
 
-        {/* Live / Peak Metrics summary badges */}
-        <div className="flex items-center gap-3 font-mono text-[12px]">
+        {/* Live / Peak Metrics & Bandwidth summary badges */}
+        <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
           {isLive && currentMb !== null && (
             <div className="px-2.5 py-1 rounded-sm bg-secondary/80 border border-border">
               <span className="text-muted-foreground text-[10px] uppercase block">Current</span>
@@ -210,6 +250,27 @@ export function RunRamUsage({
           <div className="px-2.5 py-1 rounded-sm bg-secondary/80 border border-border">
             <span className="text-muted-foreground text-[10px] uppercase block">Limit</span>
             <span className="font-semibold text-foreground tnum text-[13px]">{limitMb} MB</span>
+          </div>
+
+          <div
+            className="px-2.5 py-1 rounded-sm bg-secondary/80 border border-border"
+            title={
+              networkTotalBytes !== null
+                ? `Downloaded: ${formatBytes(networkRxBytes ?? 0)} · Uploaded: ${formatBytes(networkTxBytes ?? 0)}`
+                : 'No network bandwidth recorded for this run'
+            }
+          >
+            <span className="text-muted-foreground text-[10px] uppercase flex items-center gap-1">
+              <ArrowDownUp className="h-2.5 w-2.5" /> Bandwidth
+            </span>
+            <span className="font-semibold text-foreground tnum text-[13px]">
+              {formatBytes(networkTotalBytes)}
+            </span>
+            {networkTotalBytes !== null && (
+              <span className="text-[10px] text-muted-foreground font-normal ml-1.5 tnum">
+                ↓{formatBytes(networkRxBytes ?? 0)} ↑{formatBytes(networkTxBytes ?? 0)}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -363,6 +424,11 @@ export function RunRamUsage({
                 <div className="text-[9px] text-muted-foreground">
                   {hoveredPoint.percent}% of {limitMb} MB
                 </div>
+                {hoveredBandwidthBytes !== null && (
+                  <div className="text-[9px] text-muted-foreground tnum">
+                    BW: {formatBytes(hoveredBandwidthBytes)}
+                  </div>
+                )}
                 <div className="text-[9px] text-muted-foreground/70">
                   {new Date(hoveredPoint.timestamp).toISOString().split('T')[1].slice(0, 8)}
                 </div>
@@ -374,7 +440,7 @@ export function RunRamUsage({
             {isLive ? (
               <>
                 <Activity className="h-5 w-5 animate-pulse text-signal mb-1.5" />
-                <span>Gathering real-time container memory metrics...</span>
+                <span>Gathering real-time container memory &amp; bandwidth metrics...</span>
               </>
             ) : (
               <span>No extended time-series data recorded for this run</span>

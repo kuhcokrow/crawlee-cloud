@@ -622,12 +622,14 @@ function RunDetail() {
       {/* key: remount per run so stale cost from a previous run never renders */}
       <CostAnalysisCard key={id} runId={id} status={run.status} />
 
-      {/* Realtime RAM & Memory Usage Card */}
+      {/* Realtime RAM & Bandwidth Usage Card */}
       <RunRamUsage
         key={`ram-${id}`}
         runId={id}
         status={run.status}
         memoryLimitMbytes={run.options?.memoryMbytes}
+        initialNetworkRxBytes={run.networkRxBytes}
+        initialNetworkTxBytes={run.networkTxBytes}
       />
 
       {/* Two-column: meta + console */}
@@ -646,6 +648,8 @@ function RunDetail() {
               runId={id}
               status={run.status}
               memoryLimitMbytes={run.options?.memoryMbytes}
+              initialNetworkRxBytes={run.networkRxBytes}
+              initialNetworkTxBytes={run.networkTxBytes}
               compact
             />
           </div>

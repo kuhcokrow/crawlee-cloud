@@ -670,6 +670,20 @@ async function processRun(run: RunJob): Promise<void> {
       }
     }
 
+    // Separate best-effort UPDATE for network bandwidth counters so a
+    // deploy-skew window (runner ahead of api-migrate) never disrupts
+    // terminalization or peak memory persistence.
+    if (result.networkRxBytes !== null || result.networkTxBytes !== null) {
+      try {
+        await pool.query(
+          `UPDATE runs SET network_rx_bytes = $1, network_tx_bytes = $2 WHERE id = $3`,
+          [result.networkRxBytes, result.networkTxBytes, runId]
+        );
+      } catch (err) {
+        console.warn(`[${runId}] Failed to record network bandwidth: ${(err as Error).message}`);
+      }
+    }
+
     if (updateResult.rowCount === 0) {
       // Status was already terminal — re-read what's there so the rest of
       // the function (webhooks, retry) sees the authoritative status.

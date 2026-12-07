@@ -158,6 +158,28 @@ describe('Actor Runs Routes', () => {
       expect(run.defaultDatasetItemCount).toBeNull();
       expect(run.stats.datasetItemCount).toBe(0);
     });
+
+    it('parses BIGINT network_rx_bytes and network_tx_bytes into numeric bandwidth fields', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ total: '1' }] }).mockResolvedValueOnce({
+        rows: [
+          createRunRow({
+            id: 'run-bw',
+            network_rx_bytes: '31457280',
+            network_tx_bytes: '524288',
+          }),
+        ],
+      });
+
+      const response = await app.inject({ method: 'GET', url: '/v2/actor-runs' });
+      expect(response.statusCode).toBe(200);
+      const run = JSON.parse(response.body).data.items[0];
+      expect(run.networkRxBytes).toBe(31457280);
+      expect(run.networkTxBytes).toBe(524288);
+      expect(run.networkTotalBytes).toBe(31981568);
+      expect(run.stats.networkRxBytes).toBe(31457280);
+      expect(run.stats.networkTxBytes).toBe(524288);
+      expect(run.stats.networkTotalBytes).toBe(31981568);
+    });
   });
 
   describe('GET /v2/actor-runs/stats', () => {
@@ -170,6 +192,8 @@ describe('Actor Runs Routes', () => {
             succeeded: '4200',
             failed: '1022',
             failed_last_24h: '7',
+            bandwidth_last_24h_bytes: '104857600',
+            total_bandwidth_bytes: '2147483648',
           },
         ],
       });
@@ -184,6 +208,8 @@ describe('Actor Runs Routes', () => {
         succeeded: 4200,
         failed: 1022,
         failedLast24h: 7,
+        bandwidthLast24hBytes: 104857600,
+        totalBandwidthBytes: 2147483648,
       });
     });
 
@@ -454,6 +480,9 @@ describe('Actor Runs Routes', () => {
             max_peak_memory_mb: '768',
             total_items: '12500',
             total_compute_units: '2.5',
+            total_bandwidth_bytes: '15728640',
+            total_rx_bytes: '12582912',
+            total_tx_bytes: '3145728',
             last_run_at: new Date('2026-12-01T00:00:00Z'),
           },
         ],
@@ -479,6 +508,9 @@ describe('Actor Runs Routes', () => {
         avgPeakMemoryMb: 512,
         maxPeakMemoryMb: 768,
         totalItems: 12500,
+        totalBandwidthBytes: 15728640,
+        totalRxBytes: 12582912,
+        totalTxBytes: 3145728,
         estimatedApifyCostUsd: 1, // 2.5 CU * $0.40
       });
       expect(mockQuery.mock.calls[0]?.[1]).toEqual(['test-user-id', 14, 5]);

@@ -43,6 +43,9 @@ interface RunRow {
   exit_code: number | null;
   stats_json: Record<string, unknown> | null;
   peak_memory_mb: number | null;
+  /** Postgres BIGINT arrives as string from node-postgres. */
+  network_rx_bytes?: string | number | null;
+  network_tx_bytes?: string | number | null;
   retry_count: number;
   origin_run_id: string | null;
   run_after: Date | null;
@@ -199,6 +202,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       succeeded: string;
       failed: string;
       failed_last_24h: string;
+      bandwidth_last_24h_bytes?: string;
+      total_bandwidth_bytes?: string;
     }>(
       `SELECT
          COUNT(*)::text AS total,
@@ -208,7 +213,17 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
          COUNT(*) FILTER (
            WHERE status IN ('FAILED', 'TIMED-OUT')
              AND created_at >= date_trunc('hour', NOW()) - INTERVAL '23 hours'
-         )::text AS failed_last_24h
+         )::text AS failed_last_24h,
+         COALESCE(
+           SUM(COALESCE(network_rx_bytes, 0) + COALESCE(network_tx_bytes, 0)) FILTER (
+             WHERE created_at >= date_trunc('hour', NOW()) - INTERVAL '23 hours'
+           ),
+           0
+         )::text AS bandwidth_last_24h_bytes,
+         COALESCE(
+           SUM(COALESCE(network_rx_bytes, 0) + COALESCE(network_tx_bytes, 0)),
+           0
+         )::text AS total_bandwidth_bytes
        FROM runs
        WHERE ${wsWhere}`,
       params
@@ -221,6 +236,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         succeeded: parseInt(row.succeeded, 10),
         failed: parseInt(row.failed, 10),
         failedLast24h: parseInt(row.failed_last_24h, 10),
+        bandwidthLast24hBytes: parseOptionalBytes(row.bandwidth_last_24h_bytes) ?? 0,
+        totalBandwidthBytes: parseOptionalBytes(row.total_bandwidth_bytes) ?? 0,
       },
     };
   });
@@ -313,6 +330,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       max_peak_memory_mb: string | null;
       total_items: string;
       total_compute_units: string;
+      total_bandwidth_bytes?: string;
+      total_rx_bytes?: string;
+      total_tx_bytes?: string;
       last_run_at: Date | null;
     }>(
       `SELECT
@@ -342,6 +362,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
              ELSE 0
            END
          ), 0)::text AS total_compute_units,
+         COALESCE(SUM(COALESCE(r.network_rx_bytes, 0) + COALESCE(r.network_tx_bytes, 0)), 0)::text AS total_bandwidth_bytes,
+         COALESCE(SUM(COALESCE(r.network_rx_bytes, 0)), 0)::text AS total_rx_bytes,
+         COALESCE(SUM(COALESCE(r.network_tx_bytes, 0)), 0)::text AS total_tx_bytes,
          MAX(r.created_at) AS last_run_at
        FROM runs r
        LEFT JOIN actors a ON a.id = r.actor_id
@@ -364,7 +387,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       const successRatePct =
         finishedDecisive > 0 ? Math.round((succeededRuns / finishedDecisive) * 1000) / 10 : null;
       const avgDurationSecs =
-        row.avg_duration_secs !== null ? Math.round(parseFloat(row.avg_duration_secs) * 10) / 10 : null;
+        row.avg_duration_secs !== null
+          ? Math.round(parseFloat(row.avg_duration_secs) * 10) / 10
+          : null;
       const avgPeakMemoryMb =
         row.avg_peak_memory_mb !== null ? Math.round(parseFloat(row.avg_peak_memory_mb)) : null;
       const maxPeakMemoryMb =
@@ -372,6 +397,10 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       const totalItems = parseInt(row.total_items, 10);
       const computeUnits = parseFloat(row.total_compute_units) || 0;
       const estimatedApifyCostUsd = Math.round(computeUnits * config.apifyCuPrice * 1e4) / 1e4;
+      const totalRxBytes = parseOptionalBytes(row.total_rx_bytes) ?? 0;
+      const totalTxBytes = parseOptionalBytes(row.total_tx_bytes) ?? 0;
+      const totalBandwidthBytes =
+        parseOptionalBytes(row.total_bandwidth_bytes) ?? totalRxBytes + totalTxBytes;
 
       return {
         actorId: row.actor_id,
@@ -387,6 +416,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         avgPeakMemoryMb,
         maxPeakMemoryMb,
         totalItems,
+        totalBandwidthBytes,
+        totalRxBytes,
+        totalTxBytes,
         estimatedApifyCostUsd,
         lastRunAt: row.last_run_at,
       };
@@ -550,6 +582,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
 
       const memoryLimitMb = run.memory_mbytes ?? 1024;
       let peakMemoryMb = run.peak_memory_mb ?? null;
+      let networkRxBytes = parseOptionalBytes(run.network_rx_bytes);
+      let networkTxBytes = parseOptionalBytes(run.network_tx_bytes);
       let current: {
         runId: string;
         timestamp: string;
@@ -557,6 +591,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         limitMb: number;
         percent: number;
         peakMemoryMb: number;
+        networkRxBytes?: number;
+        networkTxBytes?: number;
+        networkTotalBytes?: number;
       } | null = null;
       let history: Array<{
         runId: string;
@@ -565,6 +602,9 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         limitMb: number;
         percent: number;
         peakMemoryMb: number;
+        networkRxBytes?: number;
+        networkTxBytes?: number;
+        networkTotalBytes?: number;
       }> = [];
 
       try {
@@ -577,6 +617,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
           current = JSON.parse(rawCurrent);
           if (current?.peakMemoryMb !== undefined) {
             peakMemoryMb = Math.max(peakMemoryMb ?? 0, current.peakMemoryMb);
+          }
+          const liveRx = parseOptionalBytes(current?.networkRxBytes);
+          const liveTx = parseOptionalBytes(current?.networkTxBytes);
+          if (liveRx !== null) {
+            networkRxBytes = Math.max(networkRxBytes ?? 0, liveRx);
+          }
+          if (liveTx !== null) {
+            networkTxBytes = Math.max(networkTxBytes ?? 0, liveTx);
           }
         }
 
@@ -595,12 +643,20 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         request.log.warn({ err }, 'Failed to read metrics from Redis');
       }
 
+      const networkTotalBytes =
+        networkRxBytes !== null || networkTxBytes !== null
+          ? (networkRxBytes ?? 0) + (networkTxBytes ?? 0)
+          : null;
+
       return {
         data: {
           runId: run.id,
           status: run.status,
           memoryLimitMb,
           peakMemoryMb,
+          networkRxBytes,
+          networkTxBytes,
+          networkTotalBytes,
           current,
           history,
         },
@@ -1538,7 +1594,21 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   );
 };
 
+function parseOptionalBytes(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.trunc(parsed);
+}
+
 function formatRun(row: RunRow) {
+  const networkRxBytes = parseOptionalBytes(row.network_rx_bytes);
+  const networkTxBytes = parseOptionalBytes(row.network_tx_bytes);
+  const networkTotalBytes =
+    networkRxBytes !== null || networkTxBytes !== null
+      ? (networkRxBytes ?? 0) + (networkTxBytes ?? 0)
+      : null;
+
   return {
     id: row.id,
     actId: row.actor_id,
@@ -1596,8 +1666,14 @@ function formatRun(row: RunRow) {
       }),
       datasetItemCount: row.default_dataset_item_count ?? 0,
       peakMemoryMb: row.peak_memory_mb ?? null,
+      networkRxBytes,
+      networkTxBytes,
+      networkTotalBytes,
     },
     peakMemoryMb: row.peak_memory_mb ?? null,
+    networkRxBytes,
+    networkTxBytes,
+    networkTotalBytes,
     retryCount: row.retry_count,
     originRunId: row.origin_run_id,
     priority: row.priority,

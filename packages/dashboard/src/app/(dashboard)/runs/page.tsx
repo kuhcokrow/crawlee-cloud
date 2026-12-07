@@ -23,7 +23,7 @@ import type { Actor, Run } from '@/lib/api';
 import { abortAllRuns, abortRun, getActors, getRunCosts, listRuns, rerunRun } from '@/lib/api';
 import { FETCH_ALL_LIMIT, PAGE_SIZE } from '@/lib/constants';
 import { RERUNNABLE, bulkRerunTargets } from '@/lib/rerun-targets';
-import { cn } from '@/lib/utils';
+import { cn, formatBytes } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
 
@@ -664,7 +664,7 @@ function RunsPageContent() {
 
       <section className="panel">
         {loading ? (
-          <TableSkeleton rows={8} cols={7} />
+          <TableSkeleton rows={8} cols={8} />
         ) : items.length === 0 ? (
           <div className="grid-bg p-16 text-center">
             <Activity className="h-6 w-6 text-muted-foreground/40 mx-auto mb-3" />
@@ -730,6 +730,7 @@ function RunsPageContent() {
                   <th className="px-5 py-2 font-normal">Status</th>
                   <th className="px-5 py-2 font-normal">Duration</th>
                   <th className="px-5 py-2 font-normal text-right">RAM</th>
+                  <th className="px-5 py-2 font-normal text-right">Bandwidth</th>
                   <th className="px-5 py-2 font-normal text-right">Items</th>
                   <th className="px-5 py-2 font-normal text-right">Cost</th>
                   <th className="px-5 py-2 font-normal text-right">Started</th>
@@ -794,6 +795,22 @@ function RunsPageContent() {
                         ) : run.options?.memoryMbytes ? (
                           <span className="text-muted-foreground/60">
                             {run.options.memoryMbytes} MB
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground/40">—</span>
+                        )}
+                      </td>
+                      <td
+                        className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap"
+                        title={
+                          run.networkTotalBytes != null
+                            ? `↓ ${formatBytes(run.networkRxBytes ?? 0)} · ↑ ${formatBytes(run.networkTxBytes ?? 0)}`
+                            : undefined
+                        }
+                      >
+                        {run.networkTotalBytes != null ? (
+                          <span className="text-foreground">
+                            {formatBytes(run.networkTotalBytes)}
                           </span>
                         ) : (
                           <span className="text-muted-foreground/40">—</span>

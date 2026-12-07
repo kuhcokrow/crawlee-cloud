@@ -100,6 +100,16 @@ export interface RunResult {
    * right-sizing.
    */
   peakMemoryMb: number | null;
+  /**
+   * Total bytes received (downloaded) by the container across non-loopback
+   * interfaces, sampled from the Docker stats API. Null when unmeasured.
+   */
+  networkRxBytes: number | null;
+  /**
+   * Total bytes transmitted (uploaded) by the container across non-loopback
+   * interfaces, sampled from the Docker stats API. Null when unmeasured.
+   */
+  networkTxBytes: number | null;
 }
 
 const docker = new Docker({
@@ -216,6 +226,9 @@ export interface RunMetricSnapshot {
   limitMb: number;
   percent: number;
   peakMemoryMb: number;
+  networkRxBytes?: number;
+  networkTxBytes?: number;
+  networkTotalBytes?: number;
 }
 
 /**
@@ -468,6 +481,69 @@ export function memoryUsageMbFromStats(stats: unknown): number | null {
   return Math.max(0, Math.round((mem.usage - inactive) / (1024 * 1024)));
 }
 
+export interface NetworkUsageBytes {
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+}
+
+/**
+ * Cumulative container network I/O (bytes received & transmitted) from a
+ * Docker stats snapshot, or null when network counters are absent/malformed.
+ * Sums across all non-loopback interfaces in `stats.networks`, with fallback
+ * to Docker's legacy singular `stats.network` object.
+ * Exported for unit tests.
+ */
+export function networkUsageBytesFromStats(stats: unknown): NetworkUsageBytes | null {
+  if (!stats || typeof stats !== 'object') return null;
+  const raw = stats as {
+    networks?: Record<string, { rx_bytes?: unknown; tx_bytes?: unknown }>;
+    network?: { rx_bytes?: unknown; tx_bytes?: unknown };
+  };
+
+  let rxBytes = 0;
+  let txBytes = 0;
+  let found = false;
+
+  if (raw.networks && typeof raw.networks === 'object' && !Array.isArray(raw.networks)) {
+    for (const [iface, counters] of Object.entries(raw.networks)) {
+      if (iface === 'lo' || !counters || typeof counters !== 'object') continue;
+      const rx = counters.rx_bytes;
+      const tx = counters.tx_bytes;
+      if (typeof rx === 'number' && Number.isFinite(rx) && rx >= 0) {
+        rxBytes += rx;
+        found = true;
+      }
+      if (typeof tx === 'number' && Number.isFinite(tx) && tx >= 0) {
+        txBytes += tx;
+        found = true;
+      }
+    }
+  }
+
+  if (!found && raw.network && typeof raw.network === 'object' && !Array.isArray(raw.network)) {
+    const rx = raw.network.rx_bytes;
+    const tx = raw.network.tx_bytes;
+    if (typeof rx === 'number' && Number.isFinite(rx) && rx >= 0) {
+      rxBytes += rx;
+      found = true;
+    }
+    if (typeof tx === 'number' && Number.isFinite(tx) && tx >= 0) {
+      txBytes += tx;
+      found = true;
+    }
+  }
+
+  if (!found) return null;
+  const roundedRx = Math.round(rxBytes);
+  const roundedTx = Math.round(txBytes);
+  return {
+    rxBytes: roundedRx,
+    txBytes: roundedTx,
+    totalBytes: roundedRx + roundedTx,
+  };
+}
+
 /**
  * Cap a run's container memory limit at what the host can actually honor.
  *
@@ -558,6 +634,8 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       finishedAt: new Date(),
       oomKilled: false,
       peakMemoryMb: null,
+      networkRxBytes: null,
+      networkTxBytes: null,
     };
   }
 
@@ -595,6 +673,8 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       finishedAt: new Date(),
       oomKilled: false,
       peakMemoryMb: null,
+      networkRxBytes: null,
+      networkTxBytes: null,
     };
   }
 
@@ -610,6 +690,8 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // one-shot stats API takes ~1s per call (computing CPU deltas), so an
   // unguarded 1s interval piles up concurrent daemon requests under load.
   let peakMemoryMb: number | null = null;
+  let networkRxBytes: number | null = null;
+  let networkTxBytes: number | null = null;
   let statsInFlight = false;
   let statsStopped = false;
   const statsTimer = setInterval(() => {
@@ -620,11 +702,26 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
         const stats: unknown = await container.stats({ stream: false });
         if (statsStopped) return;
         const usedMb = memoryUsageMbFromStats(stats);
+        const net = networkUsageBytesFromStats(stats);
+        if (net !== null) {
+          // Docker network counters are cumulative for the container's lifetime;
+          // monotonic max guards against zeroed frames right as the container exits.
+          networkRxBytes = Math.max(networkRxBytes ?? 0, net.rxBytes);
+          networkTxBytes = Math.max(networkTxBytes ?? 0, net.txBytes);
+        }
         if (usedMb !== null) {
           if (usedMb > (peakMemoryMb ?? -1)) peakMemoryMb = usedMb;
           const limitMb = memoryMb ?? 1024;
           const percent =
             limitMb > 0 ? Math.min(100, Math.round((usedMb / limitMb) * 1000) / 10) : 0;
+          const netFields =
+            networkRxBytes !== null || networkTxBytes !== null
+              ? {
+                  networkRxBytes: networkRxBytes ?? 0,
+                  networkTxBytes: networkTxBytes ?? 0,
+                  networkTotalBytes: (networkRxBytes ?? 0) + (networkTxBytes ?? 0),
+                }
+              : {};
           await writeRunMetrics(redis, runId, {
             runId,
             timestamp: new Date().toISOString(),
@@ -632,6 +729,7 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
             limitMb,
             percent,
             peakMemoryMb: peakMemoryMb ?? usedMb,
+            ...netFields,
           });
         }
       } catch {
@@ -715,6 +813,8 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
     exitCode,
     startedAt,
     peakMemoryMb,
+    networkRxBytes,
+    networkTxBytes,
     finishedAt,
     oomKilled,
   };
@@ -912,10 +1012,7 @@ export async function pullImageIfNeeded(
     cacheTtlSecs > 0 && lastPulled !== undefined && now() - lastPulled < cacheTtlSecs * 1000;
 
   const canUseLocalCache =
-    !isRegistryImage ||
-    immutable ||
-    policy === 'if-not-present' ||
-    (policy === 'smart' && isFresh);
+    !isRegistryImage || immutable || policy === 'if-not-present' || (policy === 'smart' && isFresh);
 
   if (canUseLocalCache) {
     try {
@@ -1042,7 +1139,9 @@ export async function pullImageIfNeeded(
  */
 export async function prewarmConfiguredImages(): Promise<void> {
   if (config.prewarmImages.length === 0) return;
-  console.log(`[Prewarm] Pre-pulling ${String(config.prewarmImages.length)} configured image(s)...`);
+  console.log(
+    `[Prewarm] Pre-pulling ${String(config.prewarmImages.length)} configured image(s)...`
+  );
   for (const image of config.prewarmImages) {
     try {
       await pullImageIfNeeded(image, 'prewarm', undefined, {

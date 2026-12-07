@@ -48,7 +48,7 @@ import {
 } from '@/lib/api';
 import { FETCH_ALL_LIMIT } from '@/lib/constants';
 import { WEBHOOK_EVENTS } from '@/lib/webhooks';
-import { cn } from '@/lib/utils';
+import { cn, formatBytes } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
 
@@ -1496,79 +1496,96 @@ function RunsPanel({
           </button>
         </div>
       )}
-      <table className="w-full text-[13px]">
-        <thead>
-          <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
-            <th className="px-5 py-2 font-normal">Run</th>
-            <th className="px-5 py-2 font-normal">Status</th>
-            <th className="px-5 py-2 font-normal">Duration</th>
-            <th className="px-5 py-2 font-normal text-right">Items</th>
-            <th className="px-5 py-2 font-normal text-right">Started</th>
-            <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
-          </tr>
-        </thead>
-        <tbody>
-          {runs.slice(0, 50).map((r) => (
-            <tr
-              key={r.id}
-              className="border-b border-border/60 last:border-0 hover:bg-secondary/40"
-            >
-              <td className="px-5 py-3 font-mono">
-                <span className="inline-flex items-center gap-1">
-                  <AppLink href={`/runs/${r.id}`} className="text-foreground hover:text-signal">
-                    {r.id.slice(0, 12)}
-                  </AppLink>
-                  <CopyButton value={r.id} label="Run ID" />
-                </span>
-              </td>
-              <td className="px-5 py-3">
-                <StatusChip status={r.status} />
-              </td>
-              <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum">
-                {fmtRunDuration(r.startedAt, r.finishedAt)}
-              </td>
-              <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
-                {/* Mirrors the runs grid cell (runs/page.tsx) — count
+      <div className="overflow-x-auto">
+        <table className="w-full text-[13px]">
+          <thead>
+            <tr className="text-left font-mono text-[10px] tracking-widest text-muted-foreground uppercase border-b border-border">
+              <th className="px-5 py-2 font-normal">Run</th>
+              <th className="px-5 py-2 font-normal">Status</th>
+              <th className="px-5 py-2 font-normal">Duration</th>
+              <th className="px-5 py-2 font-normal text-right">Bandwidth</th>
+              <th className="px-5 py-2 font-normal text-right">Items</th>
+              <th className="px-5 py-2 font-normal text-right">Started</th>
+              <th className="px-2 py-2 font-normal w-10" aria-label="Actions" />
+            </tr>
+          </thead>
+          <tbody>
+            {runs.slice(0, 50).map((r) => (
+              <tr
+                key={r.id}
+                className="border-b border-border/60 last:border-0 hover:bg-secondary/40"
+              >
+                <td className="px-5 py-3 font-mono">
+                  <span className="inline-flex items-center gap-1">
+                    <AppLink href={`/runs/${r.id}`} className="text-foreground hover:text-signal">
+                      {r.id.slice(0, 12)}
+                    </AppLink>
+                    <CopyButton value={r.id} label="Run ID" />
+                  </span>
+                </td>
+                <td className="px-5 py-3">
+                  <StatusChip status={r.status} />
+                </td>
+                <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum whitespace-nowrap">
+                  {fmtRunDuration(r.startedAt, r.finishedAt)}
+                </td>
+                <td
+                  className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap"
+                  title={
+                    r.networkTotalBytes != null
+                      ? `↓ ${formatBytes(r.networkRxBytes ?? 0)} · ↑ ${formatBytes(r.networkTxBytes ?? 0)}`
+                      : undefined
+                  }
+                >
+                  {r.networkTotalBytes != null ? (
+                    <span className="text-foreground">{formatBytes(r.networkTotalBytes)}</span>
+                  ) : (
+                    <span className="text-muted-foreground/40">—</span>
+                  )}
+                </td>
+                <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
+                  {/* Mirrors the runs grid cell (runs/page.tsx) — count
                     linked to /datasets/:id; see formatRun's
                     defaultDatasetItemCount JSDoc for state semantics. */}
-                {r.defaultDatasetId ? (
-                  <AppLink
-                    href={`/datasets/${r.defaultDatasetId}`}
-                    className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 justify-end"
-                  >
-                    <Database className="h-3 w-3" />
-                    {r.defaultDatasetItemCount != null
-                      ? r.defaultDatasetItemCount.toLocaleString()
-                      : '?'}
-                  </AppLink>
-                ) : (
-                  <span className="text-muted-foreground/40">—</span>
-                )}
-              </td>
-              <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                {timeAgo(r.createdAt)}
-              </td>
-              <td className="px-2 py-3 text-center">
-                {(r.status === 'READY' || r.status === 'RUNNING') && (
-                  <button
-                    type="button"
-                    title={r.status === 'READY' ? 'Cancel queued run' : 'Abort running run'}
-                    disabled={abortingIds.has(r.id) || abortingAll}
-                    onClick={() => void handleAbortOne(r)}
-                    className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
-                  >
-                    {abortingIds.has(r.id) ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Ban className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+                  {r.defaultDatasetId ? (
+                    <AppLink
+                      href={`/datasets/${r.defaultDatasetId}`}
+                      className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 justify-end"
+                    >
+                      <Database className="h-3 w-3" />
+                      {r.defaultDatasetItemCount != null
+                        ? r.defaultDatasetItemCount.toLocaleString()
+                        : '?'}
+                    </AppLink>
+                  ) : (
+                    <span className="text-muted-foreground/40">—</span>
+                  )}
+                </td>
+                <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
+                  {timeAgo(r.createdAt)}
+                </td>
+                <td className="px-2 py-3 text-center">
+                  {(r.status === 'READY' || r.status === 'RUNNING') && (
+                    <button
+                      type="button"
+                      title={r.status === 'READY' ? 'Cancel queued run' : 'Abort running run'}
+                      disabled={abortingIds.has(r.id) || abortingAll}
+                      onClick={() => void handleAbortOne(r)}
+                      className="p-1 text-muted-foreground hover:text-fail disabled:opacity-40 align-middle"
+                    >
+                      {abortingIds.has(r.id) ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Ban className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>
   );
 }

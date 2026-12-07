@@ -80,6 +80,9 @@ export interface Run {
     memoryMbytes?: number;
   };
   peakMemoryMb?: number | null;
+  networkRxBytes?: number | null;
+  networkTxBytes?: number | null;
+  networkTotalBytes?: number | null;
   /** Automatic-retry attempt number; 0 for original runs and manual reruns. */
   retryCount: number;
   /**
@@ -730,6 +733,9 @@ export interface RunMetricPoint {
   limitMb: number;
   percent: number;
   peakMemoryMb?: number;
+  networkRxBytes?: number;
+  networkTxBytes?: number;
+  networkTotalBytes?: number;
 }
 
 export interface RunMetricsData {
@@ -737,6 +743,9 @@ export interface RunMetricsData {
   status: string;
   memoryLimitMb: number;
   peakMemoryMb: number | null;
+  networkRxBytes?: number | null;
+  networkTxBytes?: number | null;
+  networkTotalBytes?: number | null;
   current: RunMetricPoint | null;
   history: RunMetricPoint[];
 }
@@ -802,9 +811,7 @@ export interface AbortAllRunsResult {
   abortedRunIds: string[];
 }
 
-export async function abortAllRuns(
-  options?: AbortAllRunsOptions
-): Promise<AbortAllRunsResult> {
+export async function abortAllRuns(options?: AbortAllRunsOptions): Promise<AbortAllRunsResult> {
   const res = await fetchApi<{ data: AbortAllRunsResult }>('/v2/actor-runs/abort-all', {
     method: 'POST',
     body: JSON.stringify(options ?? {}),
@@ -967,6 +974,8 @@ export interface RunStats {
   succeeded: number;
   failed: number;
   failedLast24h: number;
+  bandwidthLast24hBytes?: number;
+  totalBandwidthBytes?: number;
 }
 
 /**
@@ -988,11 +997,13 @@ export async function getDashboardStats(): Promise<{
   successRate: number;
   runningCount: number;
   failedLast24h: number;
+  bandwidthLast24hBytes: number;
+  totalBandwidthBytes: number;
 }> {
   try {
     // Counters come from server-side aggregates: `actors.total` and
     // `datasets.total` from the page envelope's COUNT(*); run stats from
-    // /v2/actor-runs/stats which folds five COUNT FILTER aggregates into a
+    // /v2/actor-runs/stats which folds status counts + bandwidth sums into a
     // single indexed scan. None of these scale with cluster volume.
     const emptyPage = <T>(): Page<T> => ({ items: [], total: 0, count: 0, offset: 0, limit: 0 });
     const emptyStats: RunStats = {
@@ -1001,6 +1012,8 @@ export async function getDashboardStats(): Promise<{
       succeeded: 0,
       failed: 0,
       failedLast24h: 0,
+      bandwidthLast24hBytes: 0,
+      totalBandwidthBytes: 0,
     };
     const [runStats, actors, datasets] = await Promise.all([
       getRunStats().catch(() => emptyStats),
@@ -1018,6 +1031,8 @@ export async function getDashboardStats(): Promise<{
       successRate,
       runningCount: runStats.running,
       failedLast24h: runStats.failedLast24h,
+      bandwidthLast24hBytes: runStats.bandwidthLast24hBytes ?? 0,
+      totalBandwidthBytes: runStats.totalBandwidthBytes ?? 0,
     };
   } catch {
     return {
@@ -1027,6 +1042,8 @@ export async function getDashboardStats(): Promise<{
       successRate: 100,
       runningCount: 0,
       failedLast24h: 0,
+      bandwidthLast24hBytes: 0,
+      totalBandwidthBytes: 0,
     };
   }
 }
@@ -1576,11 +1593,11 @@ export async function transferResourcesToOrg(
  */
 export function getWsUrl(): string {
   const api = getApiUrl();
-  if (api.startsWith("https://")) return "wss://" + api.slice("https://".length);
-  if (api.startsWith("http://")) return "ws://" + api.slice("http://".length);
-  if (typeof window !== "undefined") {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const prefix = api.startsWith("/") ? api : "/" + api;
+  if (api.startsWith('https://')) return 'wss://' + api.slice('https://'.length);
+  if (api.startsWith('http://')) return 'ws://' + api.slice('http://'.length);
+  if (typeof window !== 'undefined') {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const prefix = api.startsWith('/') ? api : '/' + api;
     return `${proto}//${window.location.host}${prefix}`;
   }
   return api;
@@ -1616,6 +1633,9 @@ export interface ActorAnalyticsItem {
   avgPeakMemoryMb: number | null;
   maxPeakMemoryMb: number | null;
   totalItems: number;
+  totalBandwidthBytes?: number;
+  totalRxBytes?: number;
+  totalTxBytes?: number;
   estimatedApifyCostUsd: number;
   lastRunAt: string;
 }
@@ -1625,10 +1645,7 @@ export interface ActorAnalyticsResponse {
   items: ActorAnalyticsItem[];
 }
 
-export async function getActorAnalytics(
-  days = 7,
-  limit = 10
-): Promise<ActorAnalyticsResponse> {
+export async function getActorAnalytics(days = 7, limit = 10): Promise<ActorAnalyticsResponse> {
   const qs = new URLSearchParams({
     days: String(days),
     limit: String(limit),
@@ -1688,12 +1705,12 @@ export interface UpdateTaskPayload {
 
 export async function listTasks(params?: ListTasksParams): Promise<Page<ActorTask>> {
   const qs = new URLSearchParams();
-  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
-  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-  if (params?.q) qs.set("q", params.q);
-  if (params?.actorId) qs.set("actorId", params.actorId);
+  if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.q) qs.set('q', params.q);
+  if (params?.actorId) qs.set('actorId', params.actorId);
   const s = qs.toString();
-  const res = await fetchApi<{ data: Page<ActorTask> }>(`/v2/actor-tasks${s ? `?${s}` : ""}`);
+  const res = await fetchApi<{ data: Page<ActorTask> }>(`/v2/actor-tasks${s ? `?${s}` : ''}`);
   return res.data;
 }
 
@@ -1703,8 +1720,8 @@ export async function getTask(id: string): Promise<ActorTask> {
 }
 
 export async function createTask(payload: CreateTaskPayload): Promise<ActorTask> {
-  const res = await fetchApi<{ data: ActorTask }>("/v2/actor-tasks", {
-    method: "POST",
+  const res = await fetchApi<{ data: ActorTask }>('/v2/actor-tasks', {
+    method: 'POST',
     body: JSON.stringify(payload),
   });
   return res.data;
@@ -1712,7 +1729,7 @@ export async function createTask(payload: CreateTaskPayload): Promise<ActorTask>
 
 export async function updateTask(id: string, payload: UpdateTaskPayload): Promise<ActorTask> {
   const res = await fetchApi<{ data: ActorTask }>(`/v2/actor-tasks/${encodeURIComponent(id)}`, {
-    method: "PUT",
+    method: 'PUT',
     body: JSON.stringify(payload),
   });
   return res.data;
@@ -1720,7 +1737,7 @@ export async function updateTask(id: string, payload: UpdateTaskPayload): Promis
 
 export async function deleteTask(id: string): Promise<void> {
   await fetchApi(`/v2/actor-tasks/${encodeURIComponent(id)}`, {
-    method: "DELETE",
+    method: 'DELETE',
   });
 }
 
@@ -1729,7 +1746,7 @@ export async function runTask(
   override?: { input?: unknown; timeout?: number; memory?: number; build?: string }
 ): Promise<Run> {
   const res = await fetchApi<{ data: Run }>(`/v2/actor-tasks/${encodeURIComponent(id)}/runs`, {
-    method: "POST",
+    method: 'POST',
     body: JSON.stringify(override || {}),
   });
   return res.data;
@@ -1757,18 +1774,14 @@ export interface ListAuditLogsParams extends PageParams {
   resourceType?: string;
 }
 
-export async function listAuditLogs(
-  params?: ListAuditLogsParams
-): Promise<Page<AuditLogEntry>> {
+export async function listAuditLogs(params?: ListAuditLogsParams): Promise<Page<AuditLogEntry>> {
   const qs = new URLSearchParams();
-  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
-  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-  if (params?.q) qs.set("q", params.q);
-  if (params?.action) qs.set("action", params.action);
-  if (params?.resourceType) qs.set("resourceType", params.resourceType);
+  if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.q) qs.set('q', params.q);
+  if (params?.action) qs.set('action', params.action);
+  if (params?.resourceType) qs.set('resourceType', params.resourceType);
   const s = qs.toString();
-  const res = await fetchApi<{ data: Page<AuditLogEntry> }>(
-    `/v2/audit-logs${s ? `?${s}` : ""}`
-  );
+  const res = await fetchApi<{ data: Page<AuditLogEntry> }>(`/v2/audit-logs${s ? `?${s}` : ''}`);
   return res.data;
 }

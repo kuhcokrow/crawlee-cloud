@@ -63,7 +63,7 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
     expect(res.json().error.type).toBe('record-not-found');
   });
 
-  it('returns live metrics from Redis when available', async () => {
+  it('returns live metrics and network bandwidth from Redis when available', async () => {
     mockQuery.mockResolvedValueOnce({
       rows: [
         {
@@ -73,6 +73,8 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
           status: 'RUNNING',
           memory_mbytes: 1024,
           peak_memory_mb: 200,
+          network_rx_bytes: null,
+          network_tx_bytes: null,
         },
       ],
     });
@@ -84,6 +86,9 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
       limitMb: 1024,
       percent: 24.4,
       peakMemoryMb: 250,
+      networkRxBytes: 5_242_880,
+      networkTxBytes: 1_048_576,
+      networkTotalBytes: 6_291_456,
     };
 
     const historyPoint = {
@@ -93,6 +98,9 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
       limitMb: 1024,
       percent: 17.6,
       peakMemoryMb: 180,
+      networkRxBytes: 2_097_152,
+      networkTxBytes: 524_288,
+      networkTotalBytes: 2_621_440,
     };
 
     vi.mocked(redis.get).mockResolvedValueOnce(JSON.stringify(currentMetric));
@@ -113,12 +121,15 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
       status: 'RUNNING',
       memoryLimitMb: 1024,
       peakMemoryMb: 250,
+      networkRxBytes: 5_242_880,
+      networkTxBytes: 1_048_576,
+      networkTotalBytes: 6_291_456,
       current: currentMetric,
       history: [historyPoint, currentMetric],
     });
   });
 
-  it('falls back to DB peak_memory_mb when Redis has no cached metrics', async () => {
+  it('falls back to DB peak_memory_mb and BIGINT network bytes when Redis has no cached metrics', async () => {
     mockQuery.mockResolvedValueOnce({
       rows: [
         {
@@ -128,6 +139,8 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
           status: 'SUCCEEDED',
           memory_mbytes: 512,
           peak_memory_mb: 180,
+          network_rx_bytes: '10485760',
+          network_tx_bytes: '2097152',
         },
       ],
     });
@@ -147,6 +160,48 @@ describe('Run Metrics Route (GET /actor-runs/:runId/metrics)', () => {
       status: 'SUCCEEDED',
       memoryLimitMb: 512,
       peakMemoryMb: 180,
+      networkRxBytes: 10_485_760,
+      networkTxBytes: 2_097_152,
+      networkTotalBytes: 12_582_912,
+      current: null,
+      history: [],
+    });
+  });
+
+  it('returns null network fields for legacy runs with unmeasured bandwidth', async () => {
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 'run-legacy',
+          actor_id: 'act-1',
+          user_id: 'test-user-id',
+          status: 'SUCCEEDED',
+          memory_mbytes: 512,
+          peak_memory_mb: 120,
+          network_rx_bytes: null,
+          network_tx_bytes: null,
+        },
+      ],
+    });
+
+    vi.mocked(redis.get).mockResolvedValueOnce(null);
+    vi.mocked(redis.lrange).mockResolvedValueOnce([]);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/actor-runs/run-legacy/metrics',
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.data).toEqual({
+      runId: 'run-legacy',
+      status: 'SUCCEEDED',
+      memoryLimitMb: 512,
+      peakMemoryMb: 120,
+      networkRxBytes: null,
+      networkTxBytes: null,
+      networkTotalBytes: null,
       current: null,
       history: [],
     });

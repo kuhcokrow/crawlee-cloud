@@ -551,6 +551,10 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_org_created
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
   ON audit_logs(user_id, created_at DESC) WHERE org_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+
+-- Per-run network bandwidth counters (cumulative container rx/tx bytes)
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS network_rx_bytes BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS network_tx_bytes BIGINT;
 `;
 
 export async function migrate(): Promise<void> {
