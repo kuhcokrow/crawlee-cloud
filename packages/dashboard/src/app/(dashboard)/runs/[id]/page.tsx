@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime, formatTime } from '@/lib/timezone';
 import { useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
@@ -643,10 +644,10 @@ function RunDetail() {
         <aside className="panel p-5 md:col-span-1 space-y-4 h-fit">
           <p className="eyebrow">RUNTIME</p>
           <DefRow icon={Clock} label="Started">
-            {run.startedAt ? new Date(run.startedAt).toLocaleString() : '—'}
+            {run.startedAt ? formatDateTime(run.startedAt) : '—'}
           </DefRow>
           <DefRow icon={Clock} label="Finished">
-            {run.finishedAt ? new Date(run.finishedAt).toLocaleString() : '—'}
+            {run.finishedAt ? formatDateTime(run.finishedAt) : '—'}
           </DefRow>
           <div className="pt-2 pb-1 border-t border-border/60">
             <RunRamUsage
@@ -986,16 +987,7 @@ function RunDetail() {
                             )}
                           >
                             <span className="text-muted-foreground/60 shrink-0 w-[80px] tnum">
-                              {(() => {
-                                try {
-                                  return new Date(log.timestamp)
-                                    .toISOString()
-                                    .split('T')[1]
-                                    .slice(0, 8);
-                                } catch {
-                                  return '--:--:--';
-                                }
-                              })()}
+                              {formatTime(log.timestamp)}
                             </span>
                             <span
                               className={cn(
@@ -1538,7 +1530,7 @@ function DeliveryRowExpanded({ delivery: d }: { delivery: WebhookDelivery }) {
         <span className="text-muted-foreground">
           attempt {d.attemptCount}/{d.maxAttempts}
         </span>
-        <span className="text-muted-foreground">{new Date(d.createdAt).toLocaleString()}</span>
+        <span className="text-muted-foreground">{formatDateTime(d.createdAt)}</span>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

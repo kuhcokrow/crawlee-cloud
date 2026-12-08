@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import { RefreshCw, ScrollText, Search, X } from 'lucide-react';
 import { Pagination } from '@/components/pagination';
@@ -168,7 +169,7 @@ function AuditLogsContent() {
                     className="border-b border-border/60 last:border-0 hover:bg-secondary/40 transition-colors align-top"
                   >
                     <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground tnum whitespace-nowrap">
-                      {new Date(entry.createdAt).toLocaleString()}
+                      {formatDateTime(entry.createdAt)}
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-foreground whitespace-nowrap">
                       {entry.userEmail || entry.userId?.slice(0, 12) || 'system'}

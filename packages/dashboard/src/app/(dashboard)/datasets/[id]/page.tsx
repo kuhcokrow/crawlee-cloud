@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { Suspense, useEffect, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -251,8 +252,8 @@ function DatasetDetailContent() {
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-border border border-border rounded-md overflow-hidden">
         <Tile label="Total items">{dataset.itemCount.toLocaleString()}</Tile>
-        <Tile label="Created">{new Date(dataset.createdAt).toLocaleString()}</Tile>
-        <Tile label="Modified">{new Date(dataset.modifiedAt).toLocaleString()}</Tile>
+        <Tile label="Created">{formatDateTime(dataset.createdAt)}</Tile>
+        <Tile label="Modified">{formatDateTime(dataset.modifiedAt)}</Tile>
       </div>
 
       {/* Producer backlink */}

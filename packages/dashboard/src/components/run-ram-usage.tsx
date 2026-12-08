@@ -1,5 +1,6 @@
 'use client';
 
+import { formatTime } from '@/lib/timezone';
 import { useEffect, useState, useId } from 'react';
 import { Cpu, Activity, TrendingUp, ArrowDownUp } from 'lucide-react';
 import { getRunMetrics, type Run, type RunMetricsData, type RunMetricPoint } from '@/lib/api';
@@ -430,7 +431,7 @@ export function RunRamUsage({
                   </div>
                 )}
                 <div className="text-[9px] text-muted-foreground/70">
-                  {new Date(hoveredPoint.timestamp).toISOString().split('T')[1].slice(0, 8)}
+                  {formatTime(hoveredPoint.timestamp)}
                 </div>
               </div>
             )}

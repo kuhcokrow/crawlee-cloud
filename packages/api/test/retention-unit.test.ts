@@ -14,6 +14,7 @@ const mockConfig = vi.hoisted(() => ({
   retentionDays: 30,
   retentionTombstoneDays: 90,
   retentionBatchSize: 500,
+  timezone: 'UTC',
 }));
 vi.mock('../src/config.js', () => ({ config: mockConfig }));
 
@@ -185,6 +186,7 @@ describe('initRetention', () => {
     // Reset here (not inline in test bodies) so it runs even when an
     // assertion fails mid-test.
     mockConfig.retentionEnabled = false;
+    mockConfig.timezone = 'UTC';
   });
 
   it('does not register the cron when retention is disabled', () => {
@@ -201,6 +203,18 @@ describe('initRetention', () => {
 
     expect(mockCronSchedule).toHaveBeenCalledWith('*/30 * * * *', expect.any(Function), {
       timezone: 'UTC',
+    });
+  });
+
+  it('uses configured timezone when set (e.g. Asia/Jakarta)', () => {
+    mockConfig.retentionEnabled = true;
+    mockConfig.timezone = 'Asia/Jakarta';
+    mockCronSchedule.mockReturnValueOnce({ stop: vi.fn() });
+
+    initRetention();
+
+    expect(mockCronSchedule).toHaveBeenCalledWith('*/30 * * * *', expect.any(Function), {
+      timezone: 'Asia/Jakarta',
     });
   });
 });

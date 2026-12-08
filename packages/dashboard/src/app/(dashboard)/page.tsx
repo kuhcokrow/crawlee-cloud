@@ -1,5 +1,6 @@
 'use client';
 
+import { formatHourWindow } from '@/lib/timezone';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowUpRight, BarChart3, Hammer, ListChecks, Plus, Webhook, Zap } from 'lucide-react';
@@ -704,10 +705,7 @@ function formatBucketHour(iso: string): string {
 }
 
 function formatBucketWindow(iso: string): string {
-  const start = new Date(iso);
-  const end = new Date(start.getTime() + 3600_000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(start.getHours())}:00–${pad(end.getHours())}:00`;
+  return formatHourWindow(iso);
 }
 
 function timeAgo(iso: string): string {

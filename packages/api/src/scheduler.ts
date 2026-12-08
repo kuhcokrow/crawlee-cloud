@@ -30,7 +30,7 @@ interface ScheduleRow {
 let tickHandle: ReturnType<typeof setInterval> | null = null;
 
 export function computeNextRun(expr: string, tz: string | null | undefined): Date {
-  return CronExpressionParser.parse(expr, { tz: tz || 'UTC' })
+  return CronExpressionParser.parse(expr, { tz: tz || config.timezone || 'UTC' })
     .next()
     .toDate();
 }

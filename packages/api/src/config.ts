@@ -10,6 +10,8 @@ export interface Config {
   port: number;
   logLevel: string;
   nodeEnv: string;
+  /** Default IANA timezone (e.g. 'Asia/Jakarta', 'UTC') from TIMEZONE or TZ env. */
+  timezone: string;
   databaseUrl: string;
   redisUrl: string;
   s3Endpoint: string;
@@ -135,6 +137,19 @@ function envCron(key: string, defaultValue: string): string {
   return v;
 }
 
+function envTimezone(defaultValue = 'UTC'): string {
+  const raw = (process.env.TIMEZONE || process.env.TZ || '').trim();
+  const tz = raw || defaultValue;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch {
+    throw new Error(
+      `Invalid TIMEZONE/TZ=${tz} — must be a valid IANA timezone (e.g. Asia/Jakarta, UTC)`
+    );
+  }
+  return tz;
+}
+
 function parseLogLevel(raw?: string): string {
   if (!raw) return 'info';
   const clean = raw.toLowerCase().trim();
@@ -147,6 +162,7 @@ export const config: Config = {
   port: envInt('PORT', 3000),
   logLevel: parseLogLevel(process.env.LOG_LEVEL),
   nodeEnv: env('NODE_ENV', 'development'),
+  timezone: envTimezone('UTC'),
 
   // Database - no default password in production
   databaseUrl: env('DATABASE_URL', 'postgresql://crawlee:devpassword@localhost:5432/crawlee_cloud'),

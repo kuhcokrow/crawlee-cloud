@@ -1,5 +1,6 @@
 'use client';
 
+import { getDefaultScheduleTimeZone } from '@/lib/timezone';
 import { useEffect, useMemo, useState } from 'react';
 import { CalendarClock, Clock, Loader2, Plus, Save, Trash2 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
@@ -228,7 +229,7 @@ function CreateScheduleForm({
   const [actorId, setActorId] = useState(actors[0]?.id ?? '');
   const [preset, setPreset] = useState(COMMON_CRONS[2].value); // Daily 3am
   const [customCron, setCustomCron] = useState('');
-  const [timezone, setTimezone] = useState('UTC');
+  const [timezone, setTimezone] = useState(() => getDefaultScheduleTimeZone());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -246,7 +247,7 @@ function CreateScheduleForm({
         name: name.trim(),
         actorId,
         cronExpression: cronExpression.trim(),
-        timezone: timezone.trim() || 'UTC',
+        timezone: timezone.trim() || getDefaultScheduleTimeZone(),
       });
       onCreated(created);
     } catch (err) {

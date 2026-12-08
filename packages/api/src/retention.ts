@@ -309,6 +309,7 @@ export function initRetention(): void {
     console.log('[retention] disabled (RETENTION_ENABLED=false); not registering cron');
     return;
   }
+  const timezone = config.timezone || 'UTC';
   cronTask = cron.schedule(
     config.retentionCron,
     () => {
@@ -316,10 +317,10 @@ export function initRetention(): void {
         console.error(`[retention] reaper tick crashed: ${(err as Error).message}`);
       });
     },
-    { timezone: 'UTC' }
+    { timezone }
   );
   console.log(
-    `[retention] registered: cron='${config.retentionCron}' days=${config.retentionDays} ` +
+    `[retention] registered: cron='${config.retentionCron}' tz=${timezone} days=${config.retentionDays} ` +
       `batch=${config.retentionBatchSize}`
   );
 }

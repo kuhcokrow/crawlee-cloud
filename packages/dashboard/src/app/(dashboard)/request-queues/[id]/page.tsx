@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, ListOrdered, Loader2, Trash2 } from 'lucide-react';
@@ -192,9 +193,9 @@ export default function RequestQueueDetail({ params }: { params: Promise<{ id: s
       {/* Meta */}
       <section className="panel p-5 space-y-4">
         <p className="eyebrow">META</p>
-        <DefRow label="Created">{new Date(queue.createdAt).toLocaleString()}</DefRow>
-        <DefRow label="Modified">{new Date(queue.modifiedAt).toLocaleString()}</DefRow>
-        <DefRow label="Last accessed">{new Date(queue.accessedAt).toLocaleString()}</DefRow>
+        <DefRow label="Created">{formatDateTime(queue.createdAt)}</DefRow>
+        <DefRow label="Modified">{formatDateTime(queue.modifiedAt)}</DefRow>
+        <DefRow label="Last accessed">{formatDateTime(queue.accessedAt)}</DefRow>
       </section>
 
       {queue.totalRequestCount === 0 && (

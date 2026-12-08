@@ -38,6 +38,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   const runtimeApiUrl = process.env.NEXT_PUBLIC_API_URL || process.env.API_URL || '';
+  const runtimeTimezone = process.env.NEXT_PUBLIC_TIMEZONE || process.env.TZ || '';
 
   return (
     <html lang="en" className="h-full" suppressHydrationWarning>
@@ -45,7 +46,7 @@ export default function RootLayout({
         <script
           id="runtime-env"
           dangerouslySetInnerHTML={{
-            __html: `window.__ENV__ = { NEXT_PUBLIC_API_URL: ${JSON.stringify(runtimeApiUrl)} };`,
+            __html: `window.__ENV__ = { NEXT_PUBLIC_API_URL: ${JSON.stringify(runtimeApiUrl)}, NEXT_PUBLIC_TIMEZONE: ${JSON.stringify(runtimeTimezone)} };`,
           }}
         />
       </head>

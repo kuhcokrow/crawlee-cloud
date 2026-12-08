@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime, formatTime } from '@/lib/timezone';
 import { use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
@@ -428,8 +429,8 @@ function OverviewPanel({ actor, onStarted }: { actor: Actor; onStarted: (run: Ru
         <DefRow label="ID" mono>
           {actor.id}
         </DefRow>
-        <DefRow label="Created">{new Date(actor.createdAt).toLocaleString()}</DefRow>
-        <DefRow label="Modified">{new Date(actor.modifiedAt).toLocaleString()}</DefRow>
+        <DefRow label="Created">{formatDateTime(actor.createdAt)}</DefRow>
+        <DefRow label="Modified">{formatDateTime(actor.modifiedAt)}</DefRow>
         {actor.priority && (
           <DefRow label="Queue">
             <Badge variant="warning" shape="chip">
@@ -720,7 +721,7 @@ function ConfigPanel({ actor, onSaved }: { actor: Actor; onSaved: (a: Actor) => 
           <div className="flex items-center justify-end gap-3 pt-2 border-t border-border">
             {savedAt && (
               <span className="font-mono text-[10px] text-signal tracking-widest">
-                [SAVED · {new Date(savedAt).toISOString().split('T')[1].slice(0, 8)}]
+                [SAVED · {formatTime(savedAt)}]
               </span>
             )}
             <button

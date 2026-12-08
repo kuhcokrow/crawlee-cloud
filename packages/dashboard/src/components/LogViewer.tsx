@@ -5,6 +5,7 @@ import { ScrollText, Play, Pause, Download, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { getApiUrl } from '@/lib/api';
+import { formatTime } from '@/lib/timezone';
 
 interface LogEntry {
   timestamp: string;
@@ -149,9 +150,7 @@ export function LogViewer({ runId, token }: LogViewerProps) {
         ) : (
           logs.map((log, i) => (
             <div key={i} className="flex gap-2 py-0.5 hover:bg-zinc-900/50">
-              <span className="text-muted-foreground shrink-0">
-                {new Date(log.timestamp).toLocaleTimeString()}
-              </span>
+              <span className="text-muted-foreground shrink-0">{formatTime(log.timestamp)}</span>
               <span className={`shrink-0 w-12 ${getLevelColor(log.level)}`}>[{log.level}]</span>
               <span className="text-zinc-100 break-all">{log.message}</span>
             </div>

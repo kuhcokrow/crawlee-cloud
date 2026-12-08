@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -810,7 +811,7 @@ function DeliveriesDrawer({
               )}
               {d.nextRetryAt && d.status === 'PENDING' && (
                 <p className="mt-1 font-mono text-[10px] text-muted-foreground tracking-wider">
-                  next retry · {new Date(d.nextRetryAt).toLocaleString()}
+                  next retry · {formatDateTime(d.nextRetryAt)}
                 </p>
               )}
             </div>

@@ -9,6 +9,7 @@ import { openCommandPalette } from '@/components/command-palette';
 import { MobileNavButton } from '@/components/mobile-nav';
 import { getApiUrl } from '@/lib/api';
 import { ROUTE_PREFIX } from '@/lib/path-prefix';
+import { formatClock } from '@/lib/timezone';
 import { cn } from '@/lib/utils';
 
 /*
@@ -25,11 +26,7 @@ function useClock() {
   const [time, setTime] = useState<string>('');
   useEffect(() => {
     const tick = () => {
-      const d = new Date();
-      const hh = String(d.getUTCHours()).padStart(2, '0');
-      const mm = String(d.getUTCMinutes()).padStart(2, '0');
-      const ss = String(d.getUTCSeconds()).padStart(2, '0');
-      setTime(`${hh}:${mm}:${ss}Z`);
+      setTime(formatClock());
     };
     tick();
     const id = setInterval(tick, 1000);

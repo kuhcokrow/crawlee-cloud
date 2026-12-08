@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Edit3, ListChecks, Loader2, Play, Plus, Save, Search, Trash2, X } from 'lucide-react';
@@ -284,7 +285,7 @@ function TasksContent() {
                           build · {task.options.build}
                         </span>
                       )}
-                      <span>updated · {new Date(task.modifiedAt).toLocaleString()}</span>
+                      <span>updated · {formatDateTime(task.modifiedAt)}</span>
                     </div>
 
                     {inputPreview && (

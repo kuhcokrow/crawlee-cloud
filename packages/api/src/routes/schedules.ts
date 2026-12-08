@@ -4,6 +4,7 @@
 
 import type { FastifyPluginAsync } from 'fastify';
 import { nanoid } from 'nanoid';
+import { config } from '../config.js';
 import { CreateScheduleSchema, UpdateScheduleSchema } from '../schemas/schedules.js';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
@@ -65,10 +66,11 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
 
     const actorId = actor.id;
     const targetOrgId = ws.orgId || actor.org_id || null;
+    const effectiveTimezone = data.timezone?.trim() || config.timezone || 'UTC';
 
     let nextRunAt: Date;
     try {
-      nextRunAt = computeNextRun(data.cronExpression, data.timezone ?? 'UTC');
+      nextRunAt = computeNextRun(data.cronExpression, effectiveTimezone);
     } catch (err) {
       reply.status(400);
       return { error: { message: `Invalid cron expression: ${(err as Error).message}` } };
@@ -86,14 +88,20 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
         actorId,
         data.name,
         data.cronExpression,
-        data.timezone ?? 'UTC',
+        effectiveTimezone,
         data.isEnabled ?? true,
         data.input ? JSON.stringify(data.input) : null,
         nextRunAt,
       ]
     );
 
-    void recordAuditLog(request, { action: 'schedule.create', resourceType: 'schedule', resourceId: id, orgId: targetOrgId, metadata: { name: data.name, actorId, cronExpression: data.cronExpression } });
+    void recordAuditLog(request, {
+      action: 'schedule.create',
+      resourceType: 'schedule',
+      resourceId: id,
+      orgId: targetOrgId,
+      metadata: { name: data.name, actorId, cronExpression: data.cronExpression },
+    });
     reply.status(201);
     return { data: formatSchedule(result.rows[0]!) };
   });
@@ -294,7 +302,11 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
         return { error: { type: 'record-not-found', message: 'Schedule not found' } };
       }
 
-      void recordAuditLog(request, { action: 'schedule.delete', resourceType: 'schedule', resourceId: scheduleId });
+      void recordAuditLog(request, {
+        action: 'schedule.delete',
+        resourceType: 'schedule',
+        resourceId: scheduleId,
+      });
       reply.status(204);
     }
   );

@@ -1,6 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import { formatDate } from '@/lib/timezone';
+import type React from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Users,
   Building2,
@@ -605,7 +607,7 @@ export default function TeamsPage() {
                               </td>
 
                               <td className="py-3 text-[11px] text-muted-foreground">
-                                {new Date(m.created_at).toLocaleDateString()}
+                                {formatDate(m.created_at)}
                               </td>
 
                               {canManage && (

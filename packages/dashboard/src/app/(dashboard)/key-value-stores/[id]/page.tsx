@@ -1,5 +1,6 @@
 'use client';
 
+import { formatDateTime } from '@/lib/timezone';
 import { Fragment, use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
@@ -198,8 +199,8 @@ export default function KVStoreDetail({ params }: { params: Promise<{ id: string
           {keys.length}
           {truncated ? '+' : ''}
         </Tile>
-        <Tile label="Created">{new Date(store.createdAt).toLocaleString()}</Tile>
-        <Tile label="Last accessed">{new Date(store.accessedAt).toLocaleString()}</Tile>
+        <Tile label="Created">{formatDateTime(store.createdAt)}</Tile>
+        <Tile label="Last accessed">{formatDateTime(store.accessedAt)}</Tile>
       </div>
 
       {/* Producer backlink — useful for hash-named stores where the ID alone tells you nothing. */}
