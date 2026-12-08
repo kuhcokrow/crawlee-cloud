@@ -6,12 +6,13 @@
     <img src="./logo-dark.svg" width="450" alt="Crawlee Cloud Logo" />
   </picture>
 
-**Self-hosted, open-source platform for running Apify Actors on your own infrastructure.**
+**Run your Apify Actors on your own servers. Point the SDK at your API; keep your code.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/%40crawlee-cloud%2Fcli?logo=npm&label=%40crawlee-cloud%2Fcli)](https://www.npmjs.com/package/@crawlee-cloud/cli)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue)](https://www.typescriptlang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-20+-green)](https://nodejs.org/)
+[![apify-client compatibility (nightly)](https://github.com/crawlee-cloud/crawlee-cloud/actions/workflows/compat-nightly.yml/badge.svg)](https://github.com/crawlee-cloud/crawlee-cloud/actions/workflows/compat-nightly.yml)
 
 [Dashboard](#dashboard) · [Quick Start](#quick-start) · [Documentation](#documentation) · [Community](#community--support) · [Contributing](#contributing)
 
@@ -79,6 +80,21 @@ Love the Crawlee/Apify ecosystem but want the freedom to run things your way? Cr
 
 ---
 
+## When not to use Crawlee Cloud
+
+- **You want zero ops.** You run Postgres, Redis and S3-compatible storage, and you are on call. Apify Cloud is the right choice.
+- **You rely on public Apify Store Actors.** There is no store; `GET /v2/store` searches your own Actors.
+- **You need a built-in proxy service.** Apify Proxy works by passthrough with your own Apify proxy password, and any other provider works too, but none is included.
+- **You need server-side builds or build pinning.** Builds come from `crc push`; the `build` run option is accepted and ignored.
+- **You call `run-sync` for the OUTPUT record.** It returns the run object today.
+- **You use Actor tasks or `metamorph`.** Neither is implemented yet ([#148](https://github.com/crawlee-cloud/crawlee-cloud/issues/148), [#150](https://github.com/crawlee-cloud/crawlee-cloud/issues/150)).
+- **You would host untrusted tenants.** Registration is disabled and the instance is built for one team.
+- **You run one scraper on one box.** Cron and Docker are enough.
+
+Known gaps are tracked in the [compatibility reference](docs/apify-compatibility.md) and in [open issues](https://github.com/crawlee-cloud/crawlee-cloud/issues).
+
+---
+
 ## How It Works
 
 ```bash
@@ -104,43 +120,42 @@ await Actor.exit();
 
 ## Quick Start
 
-### Prerequisites
+You need Docker with Docker Compose.
 
-- Node.js 20+
-- Docker & Docker Compose
-- PostgreSQL, Redis, and S3-compatible storage (or use our Docker setup)
+```bash
+git clone https://github.com/crawlee-cloud/crawlee-cloud.git
+cd crawlee-cloud
+docker compose up -d --build
+```
 
-### 1. Clone & Install
+That starts the API, Runner, Dashboard, PostgreSQL, Redis and MinIO, and runs the database migrations.
+
+- **Dashboard:** `http://localhost:3001` (log in with `admin@crawlee.cloud` / `crawlee.cloud`)
+- **API:** `http://localhost:3000` (`curl http://localhost:3000/health`)
+
+These are development defaults for trying it out on your machine. For a real deployment, see [Deploy](#deploy). To push and run your first Actor, follow the [quickstart tutorial](docs/quickstart-tutorial.md).
+
+### Develop from source
+
+Prerequisites: Node.js 20+, Docker and Docker Compose.
 
 ```bash
 git clone https://github.com/crawlee-cloud/crawlee-cloud.git
 cd crawlee-cloud
 npm install
-```
 
-### 2. Start Infrastructure
-
-```bash
 # Starts PostgreSQL, Redis, and MinIO
 npm run docker:dev
-```
 
-### 3. Configure Environment
-
-```bash
 cp .env.example .env
 # Edit .env with your settings
-```
 
-### 4. Build & Run
-
-```bash
 npm run build
 npm run db:migrate
 npm run dev
 ```
 
-The API server starts at `http://localhost:3000`.
+The API server starts at `http://localhost:3000`. This flow starts only the API; use the Compose stack above for the Runner and Dashboard.
 
 ### 5. Or Run via Docker Compose (GHCR Pre-built Images)
 
@@ -166,12 +181,12 @@ docker compose up -d
 
 Deploy your own instance in minutes:
 
-| Method                                                                                                                                                                               | Status         | Description                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------------- |
-| [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/crawlee-cloud/crawlee-cloud/tree/main&refcode=crawlee) | ✅ Supported   | Automated full stack — App Platform, managed PG/Redis, Runner Droplet  |
-| [VPS Deploy Script](deploy/vps/)                                                                                                                                                     | ✅ Supported   | Full stack on any Ubuntu VPS with auto-HTTPS via Caddy                 |
-| Railway                                                                                                                                                                              | 🚧 Coming soon | One-click PaaS deploy (template scaffolding present, not yet verified) |
-| Render                                                                                                                                                                               | 🚧 Coming soon | One-click PaaS deploy (blueprint present, not yet verified)            |
+| Method                                                                                                                                                                               | Status         | Description                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/crawlee-cloud/crawlee-cloud/tree/main&refcode=crawlee) | ✅ Supported   | Automated full stack — App Platform, managed PG/Redis, Runner Droplet. Set `API_SECRET` (32+ characters) and `PROXY_ENCRYPTION_KEY` (`openssl rand -hex 32`) in the deploy form. |
+| [VPS Deploy Script](deploy/vps/)                                                                                                                                                     | ✅ Supported   | Full stack on any Ubuntu VPS with auto-HTTPS via Caddy                                                                                                                           |
+| Railway                                                                                                                                                                              | 🚧 Coming soon | One-click PaaS deploy (template scaffolding present, not yet verified)                                                                                                           |
+| Render                                                                                                                                                                               | 🚧 Coming soon | One-click PaaS deploy (blueprint present, not yet verified)                                                                                                                      |
 
 See [deploy/](deploy/) for detailed instructions.
 
@@ -211,14 +226,17 @@ See [deploy/](deploy/) for detailed instructions.
 
 ## Documentation
 
-| Guide                                                                 | Description                  |
-| --------------------------------------------------------------------- | ---------------------------- |
-| [API Reference](https://crawlee.cloud/docs/api)                       | REST API endpoints and usage |
-| [CLI Guide](https://crawlee.cloud/docs/cli)                           | Command-line interface       |
-| [Dashboard](https://crawlee.cloud/docs/dashboard)                     | Web interface overview       |
-| [Deployment](https://crawlee.cloud/docs/deployment)                   | Production deployment guide  |
-| [Runner](https://crawlee.cloud/docs/runner)                           | Actor execution engine       |
-| [SDK Compatibility](https://crawlee.cloud/docs/apify-sdk-environment) | Apify SDK integration        |
+| Guide                                                                 | Description                                      |
+| --------------------------------------------------------------------- | ------------------------------------------------ |
+| [API Reference](https://crawlee.cloud/docs/api)                       | REST API endpoints and usage                     |
+| [CLI Guide](https://crawlee.cloud/docs/cli)                           | Command-line interface                           |
+| [Dashboard](https://crawlee.cloud/docs/dashboard)                     | Web interface overview                           |
+| [Deployment](https://crawlee.cloud/docs/deployment)                   | Production deployment guide                      |
+| [Runner](https://crawlee.cloud/docs/runner)                           | Actor execution engine                           |
+| [SDK Compatibility](https://crawlee.cloud/docs/apify-sdk-environment) | Apify SDK integration                            |
+| [MCP (AI agents)](docs/mcp.md)                                        | Connect Claude, Cursor and other MCP clients     |
+| [Cost comparison](docs/cost-comparison.md)                            | How run cost and the Apify estimate are computed |
+| [README badge](docs/badge.md)                                         | "Runs on Crawlee Cloud" badge for your Actor     |
 
 ---
 
@@ -240,11 +258,11 @@ See [deploy/](deploy/) for detailed instructions.
 
 ## What's New
 
-**v1.6.0** — disk-pressure protection for the runner fleet plus an Apify-parity fix on dataset reads. A near-full runner disk fails every image pull in seconds, and because work is runner-pull, a disk-full runner would out-claim healthy capacity and fast-fail the whole `READY` queue while hiding the demand from the scaler; the runner now stops claiming at `RUNNER_DISK_CLAIM_MAX_PCT` (default 90%) and, when a registry is configured, evicts unused registry-tagged actor images at `RUNNER_DISK_EVICT_PCT` (default 80%). Infra failures (pull errors, missing images) also get a small retry floor that never counts against the actor's own retry budget. On the API side, `GET /v2/datasets/:id/items` without a `limit` now streams the **entire** dataset like real Apify does, instead of silently truncating to 100 items. See the [full changelog](CHANGELOG.md#160---2026-08-05).
+**v1.7.0** — MCP support for AI agents through Apify API parity. The stock Apify MCP server (`@apify/actors-mcp-server`) now works unmodified against your instance: point its `APIFY_API_BASE_URL` at your API, and Claude Desktop, Claude Code, Cursor and other MCP clients can search, run and inspect your actors and read their datasets and key-value stores ([setup](docs/mcp.md)). The same work makes plain `apify-client` behave as it does on Apify: `/v2/actors` paths, `username~name` actor IDs, `actor.call(input)` keeping its input (see the [run-start contract](docs/apify-compatibility.md#run-start-contract)), `waitForFinish` long-polling, default builds with input schemas, `GET /v2/store`, and dataset `fields`/`omit`/`desc`. It also fixes two cross-user leaks: webhooks now fire only for their owner's runs, and actor version and build routes are scoped to the caller. The API also no longer crashes when Postgres drops a pooled connection (failover, restart). Several API responses change shape; see the [full changelog](CHANGELOG.md#170---2026-11-09).
 
-The 1.1–1.5 line that led here covered: the zombie-run reliability overhaul from a live production incident — Redis-blip-proof dead-runner detection, a zombie-run reaper, OOM kills made visible, failed-run logs archived to KV, prebuilt runner images cutting ~4.5 min off scale-up (v1.1.x); memory-aware placement, fast dead-runner reap, and the claim-time cost-attribution stamps (v1.2.0); ingest hot-path performance and runner-key self-healing (v1.2.1/1.2.2); the run-details cost analysis card (v1.3.0); per-run cost across the runs list, backed by the batch cost endpoint `GET /v2/actor-runs/costs` (v1.4.0); and safe actor force-deletion, webhook SSRF loopback fixes, and the first enforced test-coverage floors in CI (v1.5.0).
+The 1.1–1.6 line that led here covered: the zombie-run reliability overhaul from a live production incident — Redis-blip-proof dead-runner detection, a zombie-run reaper, OOM kills made visible, failed-run logs archived to KV, prebuilt runner images cutting ~4.5 min off scale-up (v1.1.x); memory-aware placement, fast dead-runner reap, and the claim-time cost-attribution stamps (v1.2.0); ingest hot-path performance and runner-key self-healing (v1.2.1/1.2.2); the run-details cost analysis card (v1.3.0); per-run cost across the runs list, backed by the batch cost endpoint `GET /v2/actor-runs/costs` (v1.4.0); and safe actor force-deletion, webhook SSRF loopback fixes, the first enforced test-coverage floors in CI (v1.5.0); and runner disk-pressure protection with full-dataset streaming on no-limit dataset reads (v1.6.0).
 
-> **Upgrading from v1.5.0 to v1.6.0** is a drop-in: no schema migration, no required env-var changes — redeploy the API (dataset fix) and runners (disk gate). The new `RUNNER_DISK_*` thresholds only need tuning if the 90/80 defaults don't fit your disk sizes. From v1.0.x or earlier, walk the [CHANGELOG](CHANGELOG.md) forward — deploy notes are flagged inline at each release.
+> **Upgrading from v1.6.0 to v1.7.0** needs a database migration, and compose installs need a one-time MinIO volume ownership fix: back up the MinIO volume and apply the fix from the Self-hosting entry of the [1.7.0 changelog](CHANGELOG.md#170---2026-11-09) before starting the new stack. Migrations do not run on startup: run them right after the new API is up (`docker compose exec api node packages/api/dist/db/migrate.js`, or `npm run db:migrate`), since routes that read the new columns fail until you do; if the API logged a `[Setup]` failure before the migration ran, restart it once. The `users.username` migration is one-way: it backfills a slug for every user and sets the column `NOT NULL`, so after rolling back to 1.6.x, that API cannot create users until you run `ALTER TABLE users ALTER COLUMN username DROP NOT NULL`. The CLI and dashboard can be upgraded in any order: they check `GET /health` and keep sending the legacy run-start body to APIs older than 1.7.0. After rolling the API back, reload open dashboard tabs, since the dashboard checks the API version once per page load. The API behaviour changes are listed at the top of the [1.7.0 changelog](CHANGELOG.md#170---2026-11-09). From v1.5.0 or earlier, walk the [CHANGELOG](CHANGELOG.md) forward — deploy notes are flagged inline at each release.
 
 ---
 

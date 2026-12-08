@@ -18,6 +18,7 @@ import {
   invalidateImagePullCache,
 } from './docker.js';
 import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
+import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy } from './proxy-resolver.js';
 import { resolveDbSsl } from './db-ssl.js';
@@ -169,18 +170,18 @@ export function getActiveRunIds(): string[] {
  */
 export async function initJobQueue(): Promise<void> {
   const ssl = resolveDbSsl(config.databaseUrl, config.nodeEnv);
-  pool = new Pool({
-    connectionString: config.databaseUrl,
-    ssl: ssl !== undefined ? ssl : undefined,
-    max: config.dbPoolMax,
-    keepAlive: true,
-    keepAliveInitialDelayMillis: 10000,
-  });
+  pool = logPoolErrors(
+    new Pool({
+      connectionString: config.databaseUrl,
+      ssl: ssl !== undefined ? ssl : undefined,
+      max: config.dbPoolMax,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+    }),
+    'db'
+  );
 
-  redis = new Redis(config.redisUrl);
-  redis.on('error', (err) => {
-    console.warn(`[Runner/Queue] Redis error: ${err.message}`);
-  });
+  redis = logClientErrors(new Redis(config.redisUrl), 'redis');
 
   // Fetch runner API key from Redis (created by API's setupAdminUser)
   runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
@@ -194,10 +195,7 @@ export async function initJobQueue(): Promise<void> {
   }
 
   // Subscribe to run and image-update notifications
-  const subscriber = new Redis(config.redisUrl);
-  subscriber.on('error', (err) => {
-    console.warn(`[Runner/Queue] Redis subscriber error: ${err.message}`);
-  });
+  const subscriber = logClientErrors(new Redis(config.redisUrl), 'redis-subscriber');
   await subscriber.subscribe('run:new', 'run:abort', 'actor:image-updated');
 
   const onAbort = createAbortHandler(
@@ -979,7 +977,16 @@ export async function triggerWebhooks(
   const run = runResult.rows[0];
   if (!run) return;
 
-  // Get applicable webhooks (global OR scoped to this actor)
+  // Get applicable webhooks: the run owner's own, global OR scoped to this
+  // actor. The owner predicate matters: a webhook with actor_id NULL is
+  // global only for the user who created it, never for every tenant.
+  //
+  // KEEP IN SYNC with packages/api/src/routes/runs.ts → queueAbortedWebhooks:
+  // aborting a READY run never reaches a runner, so the API queues those
+  // ACTOR.RUN.ABORTED deliveries itself with the same matching WHERE clause,
+  // event-type spelling and delivery-row columns as below (but
+  // next_retry_at = NOW(), since nothing sends them inline — the retry
+  // processor delivers them).
   const webhooks = await db.query<{
     id: string;
     request_url: string;
@@ -990,8 +997,9 @@ export async function triggerWebhooks(
     `SELECT * FROM webhooks
      WHERE is_enabled = true AND $1 = ANY(event_types)
        AND (actor_id IS NULL OR actor_id = $2)
-       AND (run_id IS NULL OR run_id = $3)`,
-    [eventType, run.actor_id, runId]
+       AND (run_id IS NULL OR run_id = $3)
+       AND user_id = $4`,
+    [eventType, run.actor_id, runId, run.user_id]
   );
 
   if (webhooks.rows.length === 0) return;

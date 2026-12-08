@@ -7,7 +7,7 @@
 
 import { pool } from './index.js';
 
-const schema = `
+export const schema = `
 -- Datasets
 CREATE TABLE IF NOT EXISTS datasets (
   id VARCHAR(21) PRIMARY KEY,
@@ -555,6 +555,61 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
 -- Per-run network bandwidth counters (cumulative container rx/tx bytes)
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS network_rx_bytes BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS network_tx_bytes BIGINT;
+
+-- Username slug (#110): Apify identifies actors as username/name and the
+-- Apify MCP server builds tool names from it, so the email cannot serve.
+-- Backfill existing rows oldest-first, then enforce NOT NULL.
+-- KEEP-IN-SYNC with generateUsername() in src/auth/username.ts: local
+-- part, non-[A-Za-z0-9] runs -> '-', lowercase, trim '-', truncate to 26
+-- and trim again, fallback 'user'; reserved names count as taken; on
+-- collision append -2, -3, ... shortening the base to stay within 30.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;
+-- Created before the backfill: NULLs don't collide, and the per-candidate
+-- existence check below becomes an index lookup.
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_key ON users(username);
+
+DO $$
+DECLARE
+  r RECORD;
+  base TEXT;
+  suffix TEXT;
+  candidate TEXT;
+  n INTEGER;
+BEGIN
+  FOR r IN SELECT id, email FROM users WHERE username IS NULL ORDER BY created_at, id LOOP
+    base := lower(regexp_replace(regexp_replace(r.email, '@[^@]*$', ''), '[^A-Za-z0-9]+', '-', 'g'));
+    base := rtrim(left(btrim(base, '-'), 26), '-');
+    IF base = '' THEN
+      base := 'user';
+    END IF;
+    n := 1;
+    LOOP
+      IF n = 1 THEN
+        candidate := base;
+      ELSE
+        suffix := '-' || n;
+        candidate := rtrim(left(base, 30 - length(suffix)), '-') || suffix;
+      END IF;
+      EXIT WHEN candidate NOT IN ('me', 'api', 'apify', 'system', 'anonymous')
+        AND NOT EXISTS (SELECT 1 FROM users WHERE username = candidate);
+      n := n + 1;
+    END LOOP;
+    UPDATE users SET username = candidate WHERE id = r.id;
+  END LOOP;
+END $$;
+
+ALTER TABLE users ALTER COLUMN username SET NOT NULL;
+
+-- Actor definition (input schema, README, rest of .actor/actor.json) per
+-- build, as Apify exposes it on build.actorDefinition (#112). Per build, not
+-- per actor, so rolling back to an older version restores its schema. Up to
+-- ~3.5 MB per row (a request is capped at 2 MB serialized in
+-- schemas/actors.ts; one that lacks input/readme inherits the stored ones,
+-- at most 500 KB + 1 MB): list queries must select explicit columns, not b.*.
+ALTER TABLE actor_builds ADD COLUMN IF NOT EXISTS actor_definition JSONB;
+
+-- Build numbers (<version>.<n>, #117) count a version's earlier builds.
+CREATE INDEX IF NOT EXISTS idx_actor_builds_version ON actor_builds(version_id, created_at);
 `;
 
 export async function migrate(): Promise<void> {

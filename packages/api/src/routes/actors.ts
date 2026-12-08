@@ -3,14 +3,28 @@
  */
 
 import type { FastifyPluginAsync } from 'fastify';
+import type pg from 'pg';
 import { nanoid } from 'nanoid';
 import {
   CreateActorSchema,
   UpdateActorSchema,
-  ActorRunSchema,
   DeleteActorQuerySchema,
+  type ActorDefinition,
 } from '../schemas/actors.js';
-import { query } from '../db/index.js';
+import { ListRunsQuerySchema } from '../schemas/runs.js';
+import { listRuns, loadRun, formatRun } from './runs.js';
+import {
+  parseRunStartRequest,
+  unsupportedRunBodyMessage,
+  isNonEmptyFormBody,
+} from '../lib/run-body.js';
+import {
+  waitForTerminal,
+  createWaitAbortFactory,
+  isTerminalStatus,
+  markLongPoll,
+} from '../lib/wait-for-terminal.js';
+import { query, getClient } from '../db/index.js';
 import { encryptProxyPassword } from '../lib/proxy-crypto.js';
 import { appendSearchCondition } from '../db/search.js';
 import { redis } from '../storage/redis.js';
@@ -22,22 +36,22 @@ import {
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
 import { recordAuditLog } from '../lib/audit.js';
+import {
+  resolveAccessibleActor,
+  ACTOR_NOT_FOUND,
+  type ActorRow,
+} from '../lib/resolve-actor.js';
+import { selectRunBuildStamp } from '../lib/builds.js';
 
-interface ActorRow {
-  id: string;
-  name: string;
-  user_id: string | null;
-  org_id: string | null;
-  title: string | null;
-  description: string | null;
-  default_run_options: Record<string, unknown> | null;
-  max_retries: number;
-  retry_delay_secs: number;
-  priority: boolean;
-  proxy_password_encrypted: string | null;
-  created_at: Date;
-  modified_at: Date;
-}
+/** ActorRow as returned by the queries below, with the owner's username. */
+type ActorRowWithUsername = ActorRow & { username: string | null };
+
+/** ActorRow plus the list-only columns of GET /v2/acts. */
+type ActorListRow = ActorRowWithUsername & { last_run_started_at: Date | null };
+
+// Appended to RETURNING * so POST/PUT responses carry the owner's username
+// without a second round trip (RETURNING can't join).
+const RETURNING_WITH_USERNAME = `RETURNING *, (SELECT username FROM users WHERE users.id = actors.user_id) AS username`;
 
 /**
  * Find or create the actor_versions row for a given (actor, version) pair.
@@ -53,6 +67,7 @@ interface ActorRow {
  * implicitly want when they run an actor without specifying a tag.
  */
 async function findOrCreateActorVersion(
+  db: pg.PoolClient,
   actorId: string,
   versionNumber: string,
   buildTag = 'latest'
@@ -65,28 +80,32 @@ async function findOrCreateActorVersion(
   // this in test/integration/runs-list and the codex review on PR #18
   // both flagged it.
   //
-  // We claim-and-clear in a single statement so the tag is never on
-  // zero versions or two simultaneously.
-  const existing = await query<{ id: string }>(
-    `WITH cleared AS (
-       UPDATE actor_versions SET build_tag = NULL
-       WHERE actor_id = $1 AND build_tag = $3 AND version_number <> $2
-     )
-     UPDATE actor_versions SET build_tag = $3
+  // Clear first, then claim, as two statements. A single statement (the
+  // clear in a data-modifying CTE) can't be used here: both UPDATEs run on
+  // the same snapshot in an unspecified order, and when the claim runs
+  // first it violates the unique (actor_id, build_tag) index, so the
+  // rollback re-push silently recorded no build (#117). Runs on the
+  // caller's transaction (`db`), which holds the actor row lock, so
+  // concurrent pushes of one actor clear+claim one after the other and
+  // nobody sees the tag on no version.
+  await db.query(
+    `UPDATE actor_versions SET build_tag = NULL
+     WHERE actor_id = $1 AND build_tag = $3 AND version_number <> $2`,
+    [actorId, versionNumber, buildTag]
+  );
+  const existing = await db.query<{ id: string }>(
+    `UPDATE actor_versions SET build_tag = $3
      WHERE actor_id = $1 AND version_number = $2
      RETURNING id`,
     [actorId, versionNumber, buildTag]
   );
   if (existing.rows[0]) return existing.rows[0].id;
 
-  // Version doesn't exist yet — insert claiming the tag, clearing siblings.
+  // Version doesn't exist yet — insert claiming the tag (siblings were
+  // cleared above).
   const id = nanoid();
-  const inserted = await query<{ id: string }>(
-    `WITH cleared AS (
-       UPDATE actor_versions SET build_tag = NULL
-       WHERE actor_id = $2 AND build_tag = $4 AND version_number <> $3
-     )
-     INSERT INTO actor_versions (id, actor_id, version_number, build_tag)
+  const inserted = await db.query<{ id: string }>(
+    `INSERT INTO actor_versions (id, actor_id, version_number, build_tag)
      VALUES ($1, $2, $3, $4)
      ON CONFLICT (actor_id, version_number) DO UPDATE SET version_number = EXCLUDED.version_number
      RETURNING id`,
@@ -109,9 +128,36 @@ async function findOrCreateActorVersion(
  * gets recorded, just with `version_id = NULL`. That keeps backward compat
  * for any caller still on the older payload shape.
  *
- * Best-effort: failures are logged and swallowed. The actor upsert is the
- * user's actual intent; a missing build row is a UI nicety, not a
- * correctness issue.
+ * actorDefinition (input schema, README — #112) lives on the build row:
+ *   - a new build stores the definition sent with it, or, when none was sent
+ *     (older CLI, plain image re-push), carries over a previous build's so
+ *     MCP tools generated from it don't disappear;
+ *   - a deduped (same image + version) deploy updates the latest build's
+ *     definition in place when one was sent, and leaves it alone otherwise;
+ *   - a sent definition that lacks `input` or `readme` keeps the stored ones
+ *     (see definitionWithInheritedKeysSql).
+ * The carry-over source is chosen by carryOverSourceSql. The definition is
+ * written in the same statement as the insert/update.
+ *
+ * Atomic: everything (version clear+claim, dedup select, build insert or
+ * update, current_version_id) runs on one transaction that first locks the
+ * actor row, so concurrent pushes of one actor serialize instead of
+ * interleaving (a push whose tag claim lost the race used to hit the unique
+ * (actor_id, build_tag) index and silently record no build). The lock is
+ * an UPDATE's FOR NO KEY UPDATE, not FOR UPDATE, so run starts — which insert rows
+ * referencing the actor (FK KEY SHARE) — are not blocked. Nothing inside
+ * may use the pool `query()`: it would wait on this transaction's own
+ * row lock and hang.
+ *
+ * The image is decided under the same lock: a request that sent
+ * `defaultRunOptions` re-writes them on the locked actor row, one that
+ * didn't uses the row's current image. The route's own actor UPDATE runs
+ * before (outside) the lock, so without this two concurrent pushes could
+ * leave the actor on one push's image and the newest build on the other's.
+ *
+ * Not best-effort: the build row is what the default build, runs'
+ * buildNumber and MCP tools read, so a failure is rolled back, logged and
+ * rethrown (→ 500) rather than answering 200 with no build recorded.
  */
 /**
  * Notify runners via Redis that an actor image was updated/re-pushed so they
@@ -134,55 +180,194 @@ async function notifyActorImageUpdated(
 
 async function recordBuildIfNew(
   actorId: string,
-  defaultRunOptions: unknown,
+  requestedRunOptions: Record<string, unknown> | undefined,
   versionNumber: string | undefined,
-  log: (msg: string) => void = () => undefined
+  log: (msg: string) => void = () => undefined,
+  actorDefinition?: ActorDefinition
 ): Promise<void> {
-  if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return;
-  const imageName = (defaultRunOptions as { image?: unknown }).image;
-  if (typeof imageName !== 'string' || imageName.length === 0) return;
+  const definitionJson = actorDefinition === undefined ? null : JSON.stringify(actorDefinition);
+  // Nothing to record: no image sent, and no version/definition that would
+  // attach to the stored image.
+  if (!imageOf(requestedRunOptions) && versionNumber === undefined && definitionJson === null) {
+    return;
+  }
 
+  let client: pg.PoolClient | undefined;
   try {
-    const versionId = versionNumber ? await findOrCreateActorVersion(actorId, versionNumber) : null;
+    client = await getClient();
+    await client.query('BEGIN');
+    // Locks the actor row (an UPDATE takes FOR NO KEY UPDATE), serializing
+    // concurrent recordBuildIfNew calls for this actor (see above), and
+    // re-writes the requested defaultRunOptions under that lock.
+    const locked = await client.query<{ default_run_options: unknown }>(
+      `UPDATE actors SET default_run_options = COALESCE($2::jsonb, default_run_options)
+       WHERE id = $1 RETURNING default_run_options`,
+      [actorId, requestedRunOptions === undefined ? null : JSON.stringify(requestedRunOptions)]
+    );
+    const imageName = imageOf(locked.rows[0]?.default_run_options);
+    if (!imageName) {
+      await client.query('COMMIT');
+      return;
+    }
 
-    // Dedup: skip if the most recent build for this actor already matches
-    // both image and version. Older builds (different versions) stay on
-    // record so the page shows full history.
-    const existing = await query<{ image_name: string | null; version_id: string | null }>(
-      `SELECT image_name, version_id FROM actor_builds
-       WHERE actor_id = $1
+    const versionId = versionNumber
+      ? await findOrCreateActorVersion(client, actorId, versionNumber)
+      : null;
+
+    // Dedup: skip if the most recent deploy build for this actor already
+    // matches both image and version. Older builds (different versions) stay
+    // on record so the page shows full history. Only SUCCEEDED builds count:
+    // POST /v2/acts/:id/builds inserts RUNNING rows with a generated image
+    // name, which would otherwise make every later deploy look new.
+    const existing = await client.query<{
+      id: string;
+      image_name: string | null;
+      version_id: string | null;
+    }>(
+      `SELECT id, image_name, version_id FROM actor_builds
+       WHERE actor_id = $1 AND status = 'SUCCEEDED'
        ORDER BY created_at DESC
        LIMIT 1`,
       [actorId]
     );
     const last = existing.rows[0];
-    if (last && last.image_name === imageName && (last.version_id ?? null) === versionId) {
+    // A definition-only update (no version sent) targets the latest build
+    // whatever its version — otherwise a PUT of just { actorDefinition }
+    // against a versioned build would mint a duplicate version-less build.
+    const versionMatches =
+      versionNumber === undefined && definitionJson !== null
+        ? true
+        : (last?.version_id ?? null) === versionId;
+    if (last && last.image_name === imageName && versionMatches) {
+      if (definitionJson !== null) {
+        // Keys missing from the request come from the row itself, or, if it
+        // has no definition yet, from its carry-over source.
+        await client.query(
+          `WITH src AS (${carryOverSourceSql('$3', '$4', '$5')})
+           UPDATE actor_builds b
+              SET actor_definition = ${definitionWithInheritedKeysSql(
+                'COALESCE(b.actor_definition, (SELECT actor_definition FROM src))',
+                '$2'
+              )}
+            WHERE b.id = $1`,
+          [last.id, definitionJson, actorId, last.version_id, imageName]
+        );
+      }
+      await client.query('COMMIT');
       return;
     }
 
-    await query(
-      `INSERT INTO actor_builds
-         (id, actor_id, version_id, status, image_name, started_at, finished_at)
-       VALUES ($1, $2, $3, 'SUCCEEDED', $4, NOW(), NOW())`,
-      [nanoid(), actorId, versionId, imageName]
+    // The source subquery runs before the new row exists. Timestamps use
+    // clock_timestamp(), not NOW(): NOW() is the transaction start, taken
+    // before the actor lock, so a push that waited on the lock could get an
+    // older created_at than the build it waited for and sort below it.
+    await client.query(
+      `WITH src AS (${carryOverSourceSql('$2', '$3', '$4')})
+       INSERT INTO actor_builds
+         (id, actor_id, version_id, status, image_name, started_at, finished_at, created_at,
+          actor_definition)
+       VALUES ($1, $2::varchar, $3::varchar, 'SUCCEEDED', $4::text, clock_timestamp(), clock_timestamp(),
+         clock_timestamp(),
+         CASE WHEN $5::jsonb IS NULL THEN (SELECT actor_definition FROM src)
+              ELSE ${definitionWithInheritedKeysSql('(SELECT actor_definition FROM src)', '$5')}
+         END)`,
+      [nanoid(), actorId, versionId, imageName, definitionJson]
     );
 
     // Bubble the most-recent version up to the actor row so consumers
     // (dashboard, runner) can find "the current source version" without
     // joining through builds.
     if (versionId) {
-      await query(`UPDATE actors SET current_version_id = $1, modified_at = NOW() WHERE id = $2`, [
-        versionId,
-        actorId,
-      ]);
+      await client.query(
+        `UPDATE actors SET current_version_id = $1, modified_at = NOW() WHERE id = $2`,
+        [versionId, actorId]
+      );
     }
+    await client.query('COMMIT');
   } catch (err) {
+    // A connection whose ROLLBACK failed is destroyed rather than returned
+    // to the pool mid-transaction.
+    let rollbackError: Error | undefined;
+    if (client) {
+      await client.query('ROLLBACK').catch((e: unknown) => {
+        rollbackError = e as Error;
+      });
+    }
     log(`recordBuildIfNew failed for ${actorId}: ${(err as Error).message}`);
+    client?.release(rollbackError);
+    client = undefined;
+    throw err;
+  } finally {
+    client?.release();
   }
 }
 
-export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
+/**
+ * SQL selecting the definition a build inherits: from a SUCCEEDED build of
+ * the actor that has one (registry-created builds are RUNNING/ABORTED and
+ * have none), preferring the newest build of the same version, then the
+ * newest of the same image, then the newest overall. So re-pushing an older
+ * version, or rolling back to an older image, restores that build's schema
+ * rather than the latest one. Params: actor id, version id (nullable), image.
+ */
+function carryOverSourceSql(actorParam: string, versionParam: string, imageParam: string): string {
+  return `SELECT actor_definition FROM actor_builds
+           WHERE actor_id = ${actorParam}::varchar AND status = 'SUCCEEDED'
+             AND actor_definition IS NOT NULL
+           ORDER BY COALESCE(version_id = ${versionParam}::varchar, false) DESC,
+                    COALESCE(image_name = ${imageParam}::text, false) DESC,
+                    created_at DESC
+           LIMIT 1`;
+}
+
+/**
+ * SQL for a sent definition (`definitionParam`) with `input` and `readme`
+ * filled in from `baseExpr` when the request lacks them — the CLI omits an
+ * oversize README or a missing input_schema.json rather than sending an
+ * empty one, and that must not erase the stored value. Other keys are taken
+ * from the request only. jsonb `||` lets the request's keys win.
+ */
+function definitionWithInheritedKeysSql(baseExpr: string, definitionParam: string): string {
+  return `((SELECT COALESCE(jsonb_object_agg(e.key, e.value), '{}'::jsonb)
+              FROM jsonb_each(${baseExpr}) AS e(key, value)
+             WHERE e.key IN ('input', 'readme')) || ${definitionParam}::jsonb)`;
+}
+
+/** The image reference from a default_run_options value, if it has one. */
+function imageOf(defaultRunOptions: unknown): string | undefined {
+  if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return undefined;
+  const image = (defaultRunOptions as { image?: unknown }).image;
+  return typeof image === 'string' && image.length > 0 ? image : undefined;
+}
+
+// actorDefinition is stored on a build row, and builds only exist for actors
+// with an image. Reject rather than silently dropping the definition.
+const DEFINITION_REQUIRES_IMAGE = {
+  error: { type: 'validation_error', message: 'actorDefinition requires an image' },
+};
+
+/**
+ * Options shared by the actor-scoped plugins (`actorsRoutes`, `registryRoutes`).
+ *
+ * apify-client >= 2.23.4 addresses actors as `/v2/actors/...`; older clients,
+ * the CLI and the dashboard use `/v2/acts/...`. Both plugins are plain
+ * encapsulated plugins (no decorators, no module state), so
+ * `registerV2Routes` registers each one twice, once per segment, and every
+ * route added here is served under both paths without duplicating handlers.
+ * Defaults to `acts` (and `opts` to `{}`, for callers that invoke the plugin
+ * function directly).
+ */
+export interface ActorsSegmentOptions {
+  actorsSegment?: 'acts' | 'actors';
+}
+
+export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
+  fastify,
+  opts = {}
+) => {
+  const segment = opts.actorsSegment ?? 'acts';
   fastify.addHook('preHandler', authenticate);
+  const waitAbortSignal = createWaitAbortFactory(fastify);
 
   /**
    * GET /v2/acts - List actors (filtered by user)
@@ -198,30 +383,49 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
    * Mirrors the pattern in runs.ts and datasets.ts.
    */
   fastify.get<{
-    Querystring: { offset?: string; limit?: string; q?: string };
-  }>('/acts', async (request) => {
+    // `my=1` (sent by the Apify MCP get-actor-list) is accepted and ignored:
+    // lists are always the caller's own actors.
+    Querystring: { offset?: string; limit?: string; q?: string; my?: string };
+  }>(`/${segment}`, async (request) => {
     const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const ws = await getRequestWorkspace(request);
     const params: unknown[] = [];
-    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params);
+    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params, 'a');
     const where = appendSearchCondition(wsWhere, params, request.query.q || '', [
-      'id',
-      'name',
-      'title',
-      'description',
+      'a.id',
+      'a.name',
+      'a.title',
+      'a.description',
     ]);
 
     // COUNT and SELECT run in parallel. Stable tiebreaker on `id` so
     // LIMIT/OFFSET paging doesn't drop or duplicate rows when two actors
     // share the same created_at (ms-precision ties happen on bulk imports).
+    //
+    // `stats.lastRunStartedAt` is the newest run per actor. The lateral
+    // subquery filters on user_id as well as actor_id so it walks
+    // idx_runs_user_actor_created (user_id, actor_id, created_at DESC) —
+    // there's no index on runs.actor_id alone.
     const [countResult, pageResult] = await Promise.all([
-      query<{ total: string }>(`SELECT COUNT(*)::text AS total FROM actors WHERE ${where}`, params),
-      query<ActorRow>(
-        `SELECT * FROM actors WHERE ${where}
-         ORDER BY created_at DESC, id DESC
-         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      query<{ total: string }>(
+        `SELECT COUNT(*)::text AS total FROM actors a WHERE ${where}`,
+        params
+      ),
+      query<ActorListRow>(
+        `SELECT a.*, u.username, lr.created_at AS last_run_started_at
+           FROM actors a
+           LEFT JOIN users u ON u.id = a.user_id
+           LEFT JOIN LATERAL (
+             SELECT r.created_at FROM runs r
+              WHERE r.user_id = a.user_id AND r.actor_id = a.id
+              ORDER BY r.created_at DESC
+              LIMIT 1
+           ) lr ON true
+          WHERE ${where}
+          ORDER BY a.created_at DESC, a.id DESC
+          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, limit, offset]
       ),
     ]);
@@ -234,7 +438,10 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
-        items: pageResult.rows.map(formatActor),
+        items: pageResult.rows.map((row) => ({
+          ...formatActor(row),
+          stats: { lastRunStartedAt: row.last_run_started_at ?? null },
+        })),
       },
     };
   });
@@ -253,7 +460,7 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       priority?: boolean;
       proxyPassword?: string | null;
     };
-  }>('/acts', async (request, reply) => {
+  }>(`/${segment}`, async (request, reply) => {
     const {
       name,
       title,
@@ -264,6 +471,7 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       priority,
       version,
       proxyPassword,
+      actorDefinition,
     } = CreateActorSchema.parse(request.body);
 
     const ws = await getRequestWorkspace(request);
@@ -288,17 +496,25 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
     }
     const existing = await query<ActorRow>(existingQuery, existingParams);
 
+    if (
+      actorDefinition !== undefined &&
+      !imageOf(defaultRunOptions ?? existing.rows[0]?.default_run_options)
+    ) {
+      reply.status(400);
+      return DEFINITION_REQUIRES_IMAGE;
+    }
+
     if (existing.rows[0]) {
       // Update existing actor
       const proxyParam = encryptIfSet(proxyPassword);
-      const result = await query<ActorRow>(
+      const result = await query<ActorRowWithUsername>(
         `
         UPDATE actors
         SET title = $1, description = $2, default_run_options = $3,
             max_retries = $4, retry_delay_secs = $5,
             priority = $6, proxy_password_encrypted = $7, modified_at = NOW()
         WHERE id = $8
-        RETURNING *
+        ${RETURNING_WITH_USERNAME}
       `,
         [
           title ?? existing.rows[0].title,
@@ -318,9 +534,10 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       const effectiveRunOptions = defaultRunOptions ?? existing.rows[0].default_run_options;
       await recordBuildIfNew(
         result.rows[0]!.id,
-        effectiveRunOptions,
+        defaultRunOptions,
         version,
-        (m) => fastify.log.warn(m)
+        (m) => fastify.log.warn(m),
+        actorDefinition
       );
       await notifyActorImageUpdated(effectiveRunOptions, (m) => fastify.log.warn(m));
       return { data: formatActor(result.rows[0]!) };
@@ -328,11 +545,11 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Create new actor with workspace ownership
     const id = nanoid();
-    const result = await query<ActorRow>(
+    const result = await query<ActorRowWithUsername>(
       `
       INSERT INTO actors (id, name, user_id, title, description, default_run_options, max_retries, retry_delay_secs, priority, proxy_password_encrypted, org_id)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-      RETURNING *
+      ${RETURNING_WITH_USERNAME}
     `,
       [
         id,
@@ -349,7 +566,13 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       ]
     );
 
-    await recordBuildIfNew(id, defaultRunOptions, version, (m) => fastify.log.warn(m));
+    await recordBuildIfNew(
+      id,
+      defaultRunOptions,
+      version,
+      (m) => fastify.log.warn(m),
+      actorDefinition
+    );
     await notifyActorImageUpdated(defaultRunOptions, (m) => fastify.log.warn(m));
     reply.status(201);
     return { data: formatActor(result.rows[0]!) };
@@ -358,24 +581,19 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
   /**
    * GET /v2/acts/:actorId - Get actor (user or team scoped)
    */
-  fastify.get<{ Params: { actorId: string } }>('/acts/:actorId', async (request, reply) => {
+  fastify.get<{ Params: { actorId: string } }>(`/${segment}/:actorId`, async (request, reply) => {
     const { actorId } = request.params;
     const isAdmin = request.user?.role === 'admin';
-    const params: unknown[] = [actorId];
-    const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, params);
 
-    // Get actor by ID or name, scoped to user/team access
-    const result = await query<ActorRow>(
-      `SELECT * FROM actors WHERE (id = $1 OR name = $1) AND ${accessWhere}`,
-      params
-    );
+    // Get actor by ID, name or username~name, scoped to user/team access
+    const actor = await resolveAccessibleActor(actorId, request.user!.id, isAdmin);
 
-    if (!result.rows[0]) {
+    if (!actor) {
       reply.status(404);
-      return { error: { type: 'record-not-found', message: 'Actor not found' } };
+      return ACTOR_NOT_FOUND;
     }
 
-    return { data: formatActor(result.rows[0]) };
+    return { data: formatActor(actor) };
   });
 
   /**
@@ -394,10 +612,26 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       proxyPassword?: string | null;
       version?: string;
     };
-  }>('/acts/:actorId', async (request, reply) => {
+  }>(`/${segment}/:actorId`, async (request, reply) => {
     const { actorId } = request.params;
     const updates = UpdateActorSchema.parse(request.body);
     const isAdmin = request.user?.role === 'admin';
+
+    const current = await resolveAccessibleActor(actorId, request.user!.id, isAdmin);
+    if (!current) {
+      reply.status(404);
+      return ACTOR_NOT_FOUND;
+    }
+
+    if (updates.actorDefinition !== undefined) {
+      // A defaultRunOptions in the body replaces the stored one wholesale,
+      // so its image (or lack of one) is what counts.
+      const image = imageOf(updates.defaultRunOptions ?? current.default_run_options);
+      if (!image) {
+        reply.status(400);
+        return DEFINITION_REQUIRES_IMAGE;
+      }
+    }
 
     const setClauses: string[] = ['modified_at = NOW()'];
     const values: unknown[] = [];
@@ -438,31 +672,37 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       );
     }
 
-    values.push(actorId);
-    const targetIdParam = paramIndex++;
+    values.push(current.id);
+    const actorIdParam = paramIndex++;
     const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, values);
 
     const result = await query<ActorRow>(
       `
       UPDATE actors SET ${setClauses.join(', ')}
-      WHERE (id = $${targetIdParam} OR name = $${targetIdParam}) AND ${accessWhere}
+      WHERE id = $${actorIdParam} AND ${accessWhere}
       RETURNING *
     `,
       values
     );
 
+    // Deleted between the lookup and the update.
     if (!result.rows[0]) {
       reply.status(404);
-      return { error: { type: 'record-not-found', message: 'Actor not found' } };
+      return ACTOR_NOT_FOUND;
     }
 
-    if (updates.defaultRunOptions !== undefined || updates.version !== undefined) {
+    if (
+      updates.defaultRunOptions !== undefined ||
+      updates.version !== undefined ||
+      updates.actorDefinition !== undefined
+    ) {
       const effectiveRunOptions = updates.defaultRunOptions ?? result.rows[0].default_run_options;
       await recordBuildIfNew(
         result.rows[0].id,
-        effectiveRunOptions,
+        updates.defaultRunOptions,
         updates.version,
-        (m) => fastify.log.warn(m)
+        (m) => fastify.log.warn(m),
+        updates.actorDefinition
       );
       await notifyActorImageUpdated(effectiveRunOptions, (m) => fastify.log.warn(m));
     }
@@ -471,11 +711,11 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       action: 'actor.update',
       resourceType: 'actor',
       resourceId: result.rows[0].id,
-      orgId: result.rows[0].org_id,
+      orgId: result.rows[0].org_id ?? null,
       metadata: { name: result.rows[0].name },
     });
 
-    return { data: formatActor(result.rows[0]) };
+    return { data: formatActor({ ...result.rows[0], username: current.username }) };
   });
 
   /**
@@ -484,23 +724,18 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.delete<{
     Params: { actorId: string };
     Querystring: { force?: string };
-  }>('/acts/:actorId', async (request, reply) => {
+  }>(`/${segment}/:actorId`, async (request, reply) => {
     const { actorId } = request.params;
     const { force } = DeleteActorQuerySchema.parse(request.query);
     const isAdmin = request.user?.role === 'admin';
 
-    // 1. Get actor
-    const actorParams: unknown[] = [actorId];
-    const actorAccess = buildResourceAccessWhere(request.user!.id, isAdmin, actorParams);
-    const actorRes = await query<{ id: string }>(
-      `SELECT id FROM actors WHERE (id = $1 OR name = $1) AND ${actorAccess}`,
-      actorParams
-    );
-    if (actorRes.rows.length === 0) {
+    // 1. Resolve actor (id, name, or username~name) with user/team access
+    const resolved = await resolveAccessibleActor(actorId, request.user!.id, isAdmin);
+    if (!resolved) {
       reply.status(404);
-      return { error: { type: 'record-not-found', message: 'Actor not found' } };
+      return ACTOR_NOT_FOUND;
     }
-    const targetActorId = actorRes.rows[0]!.id;
+    const targetActorId = resolved.id;
 
     if (!force) {
       // Check for any existing runs
@@ -563,9 +798,9 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
         reply.status(409);
         return {
           error: {
-            type: 'actor-has-runs',
+            type: 'actor-has-active-runs',
             message:
-              'A run was created while the actor was being deleted. Retry the force deletion.',
+              'Actor has active runs. Abort them and wait for termination before force deleting.',
           },
         };
       }
@@ -579,6 +814,7 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
         action: 'actor.delete',
         resourceType: 'actor',
         resourceId: targetActorId,
+        orgId: resolved.org_id ?? null,
         metadata: { force },
       });
       reply.status(204);
@@ -599,37 +835,65 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
+   * GET /v2/acts/:actorId/runs - List one actor's runs (user-scoped).
+   *
+   * Same query params, response shape and ordering as GET /v2/actor-runs —
+   * both go through `listRuns`. The actor is resolved by ID or name with the
+   * same user-scoped resolveActor lookup as GET /acts/:actorId, and runs are filtered by
+   * the resolved `actors.id` (the path param may be a name).
+   */
+  fastify.get<{ Params: { actorId: string } }>(
+    `/${segment}/:actorId/runs`,
+    async (request, reply) => {
+      const { actorId } = request.params;
+      const q = ListRunsQuerySchema.parse(request.query);
+
+      const isAdmin = request.user?.role === 'admin';
+      const actor = await resolveAccessibleActor(actorId, request.user!.id, isAdmin);
+
+      if (!actor) {
+        reply.status(404);
+        return ACTOR_NOT_FOUND;
+      }
+
+      const ws = actor.org_id
+        ? { orgId: actor.org_id, isPersonal: false }
+        : { orgId: null, isPersonal: true };
+      return { data: await listRuns(request.user!.id, { ...q, actorId: actor.id }, ws) };
+    }
+  );
+
+  /**
    * POST /v2/acts/:actorId/runs - Start actor run
+   *
+   * Apify contract: the body is the actor input and run options come from
+   * the query string (`timeout`, `memory`, `waitForFinish`, base64
+   * `webhooks` / `envVars`). The legacy wrapper body `{ input, timeout,
+   * memory, envVars, webhooks }` is also accepted, as a documented
+   * extension — see lib/run-body.ts. `waitForFinish=N` (clamped to 60) holds the response
+   * until the new run is terminal or N seconds pass, like GET
+   * /actor-runs/:runId, and then returns the full run object.
    */
   fastify.post<{
     Params: { actorId: string };
-    Body: {
-      input?: unknown;
-      timeout?: number;
-      memory?: number;
-      envVars?: Record<string, string>;
-      webhooks?: Array<{
-        eventTypes: string[];
-        requestUrl: string;
-        payloadTemplate?: string;
-        headersTemplate?: string;
-      }>;
-      priority?: boolean;
-    };
-  }>('/acts/:actorId/runs', async (request, reply) => {
+    Body: unknown;
+  }>(`/${segment}/:actorId/runs`, async (request, reply) => {
     const { actorId } = request.params;
-    const parsed = ActorRunSchema.parse(request.body || {});
+    const unsupported = unsupportedRunBodyMessage(request.headers['content-type'], request.body);
+    if (unsupported) {
+      reply.status(415);
+      return { error: { type: 'unsupported-media-type', message: unsupported } };
+    }
+    const parsed = parseRunStartRequest(request.body, request.query);
     const { input, envVars, webhooks } = parsed;
+    if (parsed.legacy) {
+      request.log.info({ actorId }, 'run-body: legacy');
+    }
 
     const isAdmin = request.user?.role === 'admin';
-    const checkParams: unknown[] = [actorId];
-    const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, checkParams);
-
-    // Get actor by ID or name, scoped to user / team
-    const actor = await query<ActorRow>(
-      `SELECT * FROM actors WHERE (id = $1 OR name = $1) AND ${accessWhere}`,
-      checkParams
-    );
+    // Get actor by ID, name or username~name, scoped to user / team.
+    const resolved = await resolveAccessibleActor(actorId, request.user!.id, isAdmin);
+    const actor = { rows: resolved ? [resolved] : [] };
 
     if (!actor.rows[0]) {
       reply.status(404);
@@ -638,6 +902,10 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
 
     const actorOrgId = actor.rows[0].org_id || null;
 
+    // Resolution order for timeout/memory: request override (query string,
+    // or the legacy wrapper body) → actor's
+    // default_run_options (set via `crc push` or PUT /v2/acts/:id) → the
+    // platform fallback (3600s / 1024 MB).
     const actorDefaults = (actor.rows[0].default_run_options ?? null) as {
       timeoutSecs?: number;
       memoryMbytes?: number;
@@ -647,7 +915,7 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
     // A priority actor always runs as priority — this ORs in, never
     // overrides the per-run flag off, so requesting priority=true on a
     // non-priority actor's run still works too.
-    const priority = actor.rows[0].priority || parsed.priority;
+    const priority = Boolean(actor.rows[0].priority || parsed.priority);
 
     // Create default storages for this run
     const datasetId = nanoid();
@@ -656,6 +924,9 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
     const runId = nanoid();
 
     // Create storages with workspace/user ownership.
+    // KEEP-IN-SYNC: the rerun endpoint (routes/runs.ts POST
+    // /actor-runs/:runId/rerun) clones this creation flow — storage trio,
+    // INPUT write, build stamp. Update both together.
     await query('INSERT INTO datasets (id, user_id, org_id) VALUES ($1, $2, $3)', [
       datasetId,
       request.user!.id,
@@ -672,26 +943,21 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
       actorOrgId,
     ]);
 
-    // Always store input in the KV store (empty object if not provided)
+    // Always store input in the KV store (parseRunStartRequest turns a
+    // missing input into an empty object)
     const { putKVRecord } = await import('../storage/s3.js');
-    await putKVRecord(kvStoreId, 'INPUT', JSON.stringify(input ?? {}), 'application/json');
+    await putKVRecord(kvStoreId, 'INPUT', JSON.stringify(input), 'application/json');
 
     // Stamp the run with the actor's most recent SUCCEEDED build so the
     // run row (and downstream webhook resource block) carries buildId /
     // buildNumber instead of null. NULL stays valid for actors that have
     // never been pushed — the runs API and webhook payload both tolerate
-    // it. Joined to actor_versions for the human-readable version_number.
-    const buildLookup = await query<{ build_id: string; version_number: string | null }>(
-      `SELECT b.id AS build_id, v.version_number
-         FROM actor_builds b
-         LEFT JOIN actor_versions v ON v.id = b.version_id
-        WHERE b.actor_id = $1 AND b.status = 'SUCCEEDED'
-        ORDER BY b.created_at DESC
-        LIMIT 1`,
-      [actor.rows[0].id]
-    );
-    const buildId = buildLookup.rows[0]?.build_id ?? null;
-    const buildNumber = buildLookup.rows[0]?.version_number ?? null;
+    // it.
+    // buildNumber is the build's own number ("0.1.3"), the same value GET
+    // /actor-builds/:id reports, not the bare version ("0.1").
+    const buildStamp = await selectRunBuildStamp(actor.rows[0].id);
+    const buildId = buildStamp?.build_id ?? null;
+    const buildNumber = buildStamp?.build_number ?? null;
 
     // Create run record with READY status so Runner picks it up (with user & org ownership)
     const result = await query<{
@@ -773,6 +1039,34 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
     await redis.publish('run:new', runId);
 
     reply.status(201);
+
+    // The run exists from here on: a failure while waiting must not turn
+    // into a 5xx, or apify-client retries the POST and starts a duplicate
+    // run. Any wait error falls through to the creation response.
+    if (parsed.waitForFinish > 0) {
+      const abort = waitAbortSignal(reply);
+      try {
+        const run = await waitForTerminal({
+          load: () => loadRun(runId, request.user!.id, isAdmin),
+          isTerminal: (r) => isTerminalStatus(r.status),
+          waitSecs: parsed.waitForFinish,
+          signal: abort.signal,
+          // Only a request that actually waits leaves the latency histogram.
+          onWait: () => markLongPoll(request),
+        });
+        // Only null if the run was deleted mid-wait; fall through to the
+        // creation response below.
+        if (run) return { data: formatRun(run) };
+      } catch (err) {
+        request.log.warn(
+          { err, runId },
+          'waitForFinish failed after run start; returning the created run'
+        );
+      } finally {
+        abort.dispose();
+      }
+    }
+
     return {
       data: {
         id: result.rows[0]!.id,
@@ -783,6 +1077,8 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
         defaultKeyValueStoreId: kvStoreId,
         defaultRequestQueueId: requestQueueId,
         priority,
+        buildId,
+        buildNumber,
       },
     };
   });
@@ -793,21 +1089,57 @@ export const actorsRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.post<{
     Params: { actorId: string };
-    Body: { input?: unknown };
-  }>('/acts/:actorId/run-sync', async (request, _reply) => {
-    // For now, just create the run - actual execution would be handled by runner service
-    return (fastify as any).inject({
+    Body: unknown;
+  }>(`/${segment}/:actorId/run-sync`, async (request, reply) => {
+    // For now, just create the run - it does not wait for the run to finish.
+    // Forwards body, query string (run options, `?token=`), Authorization
+    // and Content-Type so the start route sees the request as sent.
+    // Always targets /acts, which stays registered alongside the /actors alias.
+    const queryIndex = request.url.indexOf('?');
+    const search = queryIndex === -1 ? '' : request.url.slice(queryIndex);
+    const headers: Record<string, string> = {};
+    if (request.headers.authorization) headers.authorization = request.headers.authorization;
+    if (request.headers['content-type']) headers['content-type'] = request.headers['content-type'];
+    if (request.headers['x-org-id']) headers['x-org-id'] = String(request.headers['x-org-id']);
+
+    // Re-serialize the parsed body: injecting a parsed JSON string or number
+    // would send it raw. A re-serialized body is sent as JSON, whatever it
+    // arrived as — the form parser has already turned an empty
+    // form-urlencoded body into `{}`, and re-sending that with the form
+    // content type would store INPUT as the string "{}". Bodies the start
+    // route refuses keep their raw form and content type so it answers them
+    // with the same 415: Buffers (text/plain, octet-stream) and non-empty
+    // form-urlencoded strings.
+    let payload: string | Buffer | undefined;
+    if (
+      Buffer.isBuffer(request.body) ||
+      isNonEmptyFormBody(request.headers['content-type'], request.body)
+    ) {
+      payload = request.body as string | Buffer;
+    } else if (request.body !== undefined) {
+      payload = JSON.stringify(request.body);
+      headers['content-type'] = 'application/json';
+    }
+
+    const res = await fastify.inject({
       method: 'POST',
-      url: `/v2/acts/${request.params.actorId}/runs`,
-      payload: request.body,
+      url: `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs${search}`,
+      headers,
+      ...(payload !== undefined ? { payload } : {}),
     });
+    reply.status(res.statusCode);
+    const contentType = res.headers['content-type'];
+    if (contentType) reply.header('content-type', contentType);
+    return reply.send(res.payload);
   });
 };
 
-function formatActor(row: ActorRow) {
+function formatActor(row: ActorRowWithUsername) {
   return {
     id: row.id,
     name: row.name,
+    // apify-client / the Apify MCP server address actors as `username/name`.
+    username: row.username,
     userId: row.user_id,
     title: row.title,
     description: row.description,

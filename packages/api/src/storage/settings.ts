@@ -94,7 +94,7 @@ export async function getEffectiveExecutionConfig(): Promise<ExecutionSystemSett
     maxConcurrentRuns: parseInt(process.env.MAX_CONCURRENT_RUNS || '10', 10),
     defaultMemoryMb: parseInt(process.env.DEFAULT_MEMORY_MB || '1024', 10),
     defaultTimeoutSecs: parseInt(process.env.DEFAULT_TIMEOUT_SECS || '3600', 10),
-    apifyCuPrice: config.apifyCuPrice ?? 0.4,
+    apifyCuPrice: config.apifyCuPrice ?? 0.2,
   };
 
   return getSystemSetting<ExecutionSystemSettings>('system.execution', envDefault);

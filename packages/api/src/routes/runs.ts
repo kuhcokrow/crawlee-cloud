@@ -3,28 +3,41 @@
  */
 
 import type { FastifyPluginAsync } from 'fastify';
+import type pg from 'pg';
 import { nanoid } from 'nanoid';
 import { query, getClient } from '../db/index.js';
 import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import {
   UpdateRunSchema,
+  TERMINAL_RUN_STATUSES,
   ListRunsQuerySchema,
   RunsHistogramQuerySchema,
   AbortAllRunsBodySchema,
   RunsActorAnalyticsQuerySchema,
+  type ListRunsQuery,
 } from '../schemas/runs.js';
 import { config } from '../config.js';
-import { computeYourCostUsd, type CostWindow } from '../lib/run-cost.js';
+import { computeYourCostUsd, hasRecordedPrice, type CostWindow } from '../lib/run-cost.js';
 import {
   getRequestWorkspace,
   requireWorkspaceRole,
   buildWorkspaceWhere,
   buildResourceAccessWhere,
+  type WorkspaceScope,
 } from '../auth/workspace.js';
 import { recordAuditLog } from '../lib/audit.js';
+import {
+  waitForTerminal,
+  parseWaitForFinish,
+  createWaitAbortFactory,
+  isTerminalStatus,
+  markLongPoll,
+} from '../lib/wait-for-terminal.js';
+import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
+import { selectRunBuildStamp } from '../lib/builds.js';
 
-interface RunRow {
+export interface RunRow {
   id: string;
   actor_id: string | null;
   user_id: string | null;
@@ -78,101 +91,51 @@ const RUN_SELECT_WITH_DATASET_COUNT = `
   LEFT JOIN datasets d ON d.id = r.default_dataset_id
 `;
 
+/**
+ * Loads one run (with its live dataset item count) scoped to `userId`, or
+ * null. Each call checks out its own pooled connection, so it is safe as a
+ * `waitForTerminal` loader.
+ */
+export async function loadRun(
+  runId: string,
+  userId: string,
+  isAdmin = false
+): Promise<RunRow | null> {
+  const params: unknown[] = [runId];
+  const accessWhere = buildResourceAccessWhere(userId, isAdmin, params, 'r');
+  const result = await query<RunRow>(
+    `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND ${accessWhere}`,
+    params
+  );
+  return result.rows[0] ?? null;
+}
+
 export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
+  const waitAbortSignal = createWaitAbortFactory(fastify);
 
   /**
    * GET /v2/actor-runs - List runs (user-scoped, filterable, paginated).
    *
    * Query params (all optional):
-   *   status   = READY|RUNNING|SUCCEEDED|FAILED|TIMED-OUT|ABORTED
+   *   status   = READY|RUNNING|SUCCEEDED|FAILED|TIMING-OUT|TIMED-OUT|ABORTING|ABORTED,
+   *              or a comma-separated list of them (any-of)
    *   actorId  = filter to one actor
-   *   since    = ISO datetime, runs created at >= this
-   *   until    = ISO datetime, runs created at <  this
+   *   since    = ISO datetime, runs created at >= this (extension)
+   *   until    = ISO datetime, runs created at <  this (extension)
+   *   startedAfter / startedBefore = ISO datetime, run start time (created
+   *              time while READY), both bounds inclusive — Apify's filters
    *   limit    = page size, default 50, max 200
    *   offset   = page offset, default 0
-   *   desc     = sort by created_at desc (default true). 'false' for asc.
+   *   desc     = sort by created_at desc (default true). 'false'/'0' for asc.
    *
    * Returns Apify-shaped { data: { total, count, offset, limit, desc, items } }
    * where total is the *real* count of matching rows (not the page size).
    */
   fastify.get('/actor-runs', async (request) => {
     const q = ListRunsQuerySchema.parse(request.query);
-    const limit = q.limit ?? 50;
-    const offset = q.offset ?? 0;
-    const desc = q.desc;
-
-    // Build WHERE clause dynamically while keeping queries parameterised.
-    // Columns are qualified with `r.` because the SELECT below LEFT JOINs
-    // datasets, and `user_id` / `created_at` exist on BOTH tables —
-    // unqualified references would error with "column reference is
-    // ambiguous". The COUNT query doesn't join, but using `r.` there
-    // too keeps the where-builder uniform (and harmless: bare-`runs`
-    // can be aliased to `r` via the table-alias form below).
     const ws = await getRequestWorkspace(request);
-    const params: unknown[] = [];
-    const wsWhere = buildWorkspaceWhere(ws, request.user!.id, params, 'r');
-    const where: string[] = [wsWhere];
-    let p = params.length + 1;
-    if (q.status !== undefined) {
-      where.push(`r.status = $${p++}`);
-      params.push(q.status);
-    }
-    if (q.actorId !== undefined) {
-      where.push(`r.actor_id = $${p++}`);
-      params.push(q.actorId);
-    }
-    if (q.since !== undefined) {
-      where.push(`r.created_at >= $${p++}`);
-      params.push(q.since);
-    }
-    if (q.until !== undefined) {
-      where.push(`r.created_at < $${p++}`);
-      params.push(q.until);
-    }
-    const whereSql = where.join(' AND ');
-
-    // COUNT and SELECT run in parallel — both share the same composite index
-    // so the count query is cheap up to ~hundreds of thousands of rows.
-    const [countResult, pageResult] = await Promise.all([
-      query<{ total: string }>(
-        `SELECT COUNT(*)::text AS total FROM runs r WHERE ${whereSql}`,
-        params
-      ),
-      query<RunRow>(
-        // Stable tiebreaker on `id`. Without it, LIMIT/OFFSET pagination
-        // can drop or duplicate rows when two runs share the exact same
-        // created_at (ms-precision ties are realistic at 140 scrapers ×
-        // burst writes — Postgres doesn't guarantee row order on ties).
-        //
-        // WHERE-clause columns are `r.`-qualified above because the
-        // LEFT JOIN below brings in `datasets`, which shares the
-        // `user_id` and `created_at` column names with `runs` —
-        // unqualified references would error with "column reference
-        // is ambiguous". `status` and `actor_id` are not ambiguous
-        // today, but qualifying them keeps the where-builder uniform
-        // and protects against future columns being added on either
-        // side of the join.
-        `${RUN_SELECT_WITH_DATASET_COUNT}
-         WHERE ${whereSql}
-         ORDER BY r.created_at ${desc ? 'DESC' : 'ASC'}, r.id ${desc ? 'DESC' : 'ASC'}
-         LIMIT $${p++} OFFSET $${p++}`,
-        [...params, limit, offset]
-      ),
-    ]);
-
-    const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
-
-    return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        desc,
-        items: pageResult.rows.map(formatRun),
-      },
-    };
+    return { data: await listRuns(request.user!.id, q, ws) };
   });
 
   /**
@@ -535,24 +498,48 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
 
   /**
    * GET /v2/actor-runs/:runId - Get run (user or team scoped)
+   *
+   * `waitForFinish=N` (seconds, floored, clamped to 60) long-polls: the
+   * request is held until the run is terminal or N seconds pass (at most
+   * MAX_WAIT_MS, ~55s, to stay under 60s proxy timeouts), then returns the
+   * current state (terminal or not). A failed re-poll returns the last state. Client disconnect and server shutdown
+   * end the wait early. Not-found returns 404 without waiting.
    */
   fastify.get<{ Params: { runId: string } }>('/actor-runs/:runId', async (request, reply) => {
     const { runId } = request.params;
     const isAdmin = request.user?.role === 'admin';
-    const params: unknown[] = [runId];
-    const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, params, 'r');
+    const waitSecs = parseWaitForFinish(request.query);
 
-    const result = await query<RunRow>(
-      `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND ${accessWhere}`,
-      params
-    );
+    const load = () => loadRun(runId, request.user!.id, isAdmin);
 
-    if (!result.rows[0]) {
+    let row: RunRow | null;
+    if (waitSecs > 0) {
+      const abort = waitAbortSignal(reply);
+      try {
+        row = await waitForTerminal({
+          load,
+          isTerminal: (r) => isTerminalStatus(r.status),
+          waitSecs,
+          signal: abort.signal,
+          // Only requests that are actually held open leave the latency
+          // histogram; already-terminal / not-found answers stay in it.
+          onWait: () => markLongPoll(request),
+          onLoadError: (err) =>
+            request.log.warn({ err, runId }, 'waitForFinish re-poll failed; returning last state'),
+        });
+      } finally {
+        abort.dispose();
+      }
+    } else {
+      row = await load();
+    }
+
+    if (!row) {
       reply.status(404);
       return { error: { type: 'record-not-found', message: 'Run not found' } };
     }
 
-    return { data: formatRun(result.rows[0]) };
+    return { data: formatRun(row) };
   });
 
   /**
@@ -766,8 +753,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       return { error: { type: 'record-not-found', message: 'Run not found' } };
     }
 
-    const TERMINAL = ['SUCCEEDED', 'FAILED', 'TIMED-OUT', 'ABORTED'];
-    if (!TERMINAL.includes(run.status) || !run.started_at || !run.finished_at) {
+    if (!isTerminalStatus(run.status) || !run.started_at || !run.finished_at) {
       reply.status(400);
       return {
         error: {
@@ -793,12 +779,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       run.runner_price_hourly === null ? null : parseFloat(run.runner_price_hourly);
 
     let siblings: CostWindow[] = [];
-    if (
-      run.runner_provider !== 'local-docker' &&
-      run.runner_id &&
-      priceHourly !== null &&
-      Number.isFinite(priceHourly)
-    ) {
+    if (hasRecordedPrice({ runnerId: run.runner_id, priceHourly })) {
       // Siblings across ALL users — droplets are platform-wide. Only
       // window timestamps leave the query; no cross-user data exposure.
       const siblingRes = await query<CostWindow & Record<string, unknown>>(
@@ -903,14 +884,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         params
       );
 
-      // One set-based sibling query for every droplet-attributed run in the
+      // One set-based sibling query for every run with a recorded price in the
       // batch — same overlap-window predicate as the single-run endpoint,
-      // keyed back to its target run. Self-hosted / unrecorded runs skip it.
-      const attributed = runsRes.rows.filter(
-        (r) =>
-          r.runner_provider !== 'local-docker' &&
-          r.runner_id !== null &&
-          r.runner_price_hourly !== null
+      // keyed back to its target run. Runs without a recorded price skip it.
+      const attributed = runsRes.rows.filter((r) =>
+        hasRecordedPrice({
+          runnerId: r.runner_id,
+          priceHourly: r.runner_price_hourly === null ? null : parseFloat(r.runner_price_hourly),
+        })
       );
       const siblingsByRun = new Map<string, CostWindow[]>();
       if (attributed.length > 0) {
@@ -934,7 +915,10 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const now = new Date();
-      const costs: Record<string, { yourCostUsd: number | null }> = {};
+      // runnerProvider lets a client tell a self-hosted run (unknown price)
+      // from one whose attribution was never recorded — both have a null cost.
+      const costs: Record<string, { yourCostUsd: number | null; runnerProvider: string | null }> =
+        {};
       for (const run of runsRes.rows) {
         const priceHourly =
           run.runner_price_hourly === null ? null : parseFloat(run.runner_price_hourly);
@@ -951,6 +935,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         );
         costs[run.id] = {
           yourCostUsd: yourCostUsd === null ? null : Math.round(yourCostUsd * 1e6) / 1e6,
+          runnerProvider: run.runner_provider,
         };
       }
       return { data: { costs } };
@@ -979,7 +964,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       values.push(status);
 
       // Set finished_at if terminal status
-      if (['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED-OUT'].includes(status)) {
+      if (TERMINAL_RUN_STATUSES.includes(status)) {
         setClauses.push('finished_at = NOW()');
       }
     }
@@ -1023,58 +1008,99 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
 
   /**
    * POST /v2/actor-runs/:runId/abort - Abort run (user-scoped)
+   *
+   * Apify parity:
+   *   READY    → ABORTED here; the runner only claims READY rows, so it
+   *              never starts. ACTOR.RUN.ABORTED webhooks are queued for
+   *              the runner's retry processor to deliver.
+   *   RUNNING  → ABORTED + `run:abort` so the owning runner kills the
+   *              container (it fires the webhooks on container exit).
+   *   terminal → 200 with the run unchanged (apify-client's abort() throws
+   *              on 404, so a finished run must not be an error).
+   *   unknown / other user's run → 404.
    */
   fastify.post<{ Params: { runId: string } }>(
     '/actor-runs/:runId/abort',
     async (request, reply) => {
       const { runId } = request.params;
       const isAdmin = request.user?.role === 'admin';
-      const params: unknown[] = [runId];
-      const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, params);
+      const userId = request.user!.id;
 
       // CTE pattern (see PUT handler above for rationale) — keeps the
       // formatRun output shape consistent across endpoints.
-      const result = await query<RunRow>(
-        `
+      const buildAbortQuery = (status: 'READY' | 'RUNNING') => {
+        const params: unknown[] = [runId];
+        const accessWhere = buildResourceAccessWhere(userId, isAdmin, params);
+        const sql = `
       WITH updated AS (
         UPDATE runs
         SET status = 'ABORTED', finished_at = NOW(), modified_at = NOW()
-        WHERE id = $1 AND status IN ('READY', 'RUNNING') AND ${accessWhere}
+        WHERE id = $1 AND status = '${status}' AND ${accessWhere}
         RETURNING *
       )
       SELECT r.*, d.item_count AS default_dataset_item_count
       FROM updated r
       LEFT JOIN datasets d ON d.id = r.default_dataset_id
-    `,
-        params
-      );
+    `;
+        return { sql, params };
+      };
 
-      if (!result.rows[0]) {
-        reply.status(404);
-        return {
-          error: { type: 'record-not-found', message: 'Run not found or already finished' },
-        };
-      }
-
-      // Tell the owning runner to stop the container. Without this the
-      // container keeps crawling until natural exit or timeout_secs
-      // (default 3600s), and its heartbeat claim blocks scale-down the
-      // whole time. Best-effort: the DB status is already terminal, so a
-      // failed publish only delays the kill (timeout still bounds it).
+      // READY: flip the status and queue the webhook deliveries in one
+      // transaction, so a committed abort always has its deliveries.
+      const client = await getClient();
+      let abortedReady: RunRow | undefined;
       try {
-        await redis.publish('run:abort', runId);
+        await client.query('BEGIN');
+        const readyQ = buildAbortQuery('READY');
+        const ready = await client.query<RunRow>(readyQ.sql, readyQ.params);
+        abortedReady = ready.rows[0];
+        if (abortedReady) await queueAbortedWebhooks(client, abortedReady);
+        await client.query('COMMIT');
       } catch (err) {
-        fastify.log.warn(`Failed to publish run:abort for ${runId}: ${(err as Error).message}`);
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // Ignore rollback errors if transaction was already aborted or connection closed
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (abortedReady) {
+        void recordAuditLog(request, {
+          action: 'run.abort',
+          resourceType: 'run',
+          resourceId: runId,
+          metadata: { actorId: abortedReady.actor_id, previousStatus: 'READY' },
+        });
+        return { data: formatRun(abortedReady) };
       }
 
-      void recordAuditLog(request, {
-        action: 'run.abort',
-        resourceType: 'run',
-        resourceId: runId,
-        metadata: { actorId: result.rows[0].actor_id },
-      });
+      const runningQ = buildAbortQuery('RUNNING');
+      const running = await query<RunRow>(runningQ.sql, runningQ.params);
+      if (running.rows[0]) {
+        try {
+          await redis.publish('run:abort', runId);
+        } catch (err) {
+          fastify.log.warn(`Failed to publish run:abort for ${runId}: ${(err as Error).message}`);
+        }
+        void recordAuditLog(request, {
+          action: 'run.abort',
+          resourceType: 'run',
+          resourceId: runId,
+          metadata: { actorId: running.rows[0].actor_id, previousStatus: 'RUNNING' },
+        });
+        return { data: formatRun(running.rows[0]) };
+      }
 
-      return { data: formatRun(result.rows[0]) };
+      // Neither update matched: either the run is already finished
+      // (return it unchanged) or it doesn't exist / isn't accessible (404).
+      const existing = await loadRun(runId, userId, isAdmin);
+      if (!existing) {
+        reply.status(404);
+        return { error: { type: 'record-not-found', message: 'Run not found' } };
+      }
+      return { data: formatRun(existing) };
     }
   );
 
@@ -1306,17 +1332,12 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         // the origin's stamp: the runner always executes the current
         // `:latest` image anyway (it never reads build_id), so copying a
         // pre-rebuild stamp would make the run row lie about what ran.
-        const buildLookup = await client.query<{ build_id: string; version_number: string | null }>(
-          `SELECT b.id AS build_id, v.version_number
-             FROM actor_builds b
-             LEFT JOIN actor_versions v ON v.id = b.version_id
-            WHERE b.actor_id = $1 AND b.status = 'SUCCEEDED'
-            ORDER BY b.created_at DESC
-            LIMIT 1`,
-          [originRun.actor_id]
-        );
-        const buildId = buildLookup.rows[0]?.build_id ?? null;
-        const buildNumber = buildLookup.rows[0]?.version_number ?? null;
+        // Same buildNumber as the builds API reports for this build.
+        const buildStamp = originRun.actor_id
+          ? await selectRunBuildStamp(originRun.actor_id, client)
+          : null;
+        const buildId = buildStamp?.build_id ?? null;
+        const buildNumber = buildStamp?.build_number ?? null;
 
         const result = await client.query<RunRow>(
           `
@@ -1520,15 +1541,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
 
   /**
    * GET /v2/actor-runs/:runId/dataset/items - Get run's dataset items
-   * (Convenience endpoint)
+   * (Convenience endpoint — same query semantics as
+   * GET /v2/datasets/:datasetId/items via the shared sendDatasetItems)
    */
   fastify.get<{
     Params: { runId: string };
-    Querystring: { offset?: string; limit?: string };
+    Querystring: DatasetItemsQuery;
   }>('/actor-runs/:runId/dataset/items', async (request, reply) => {
     const { runId } = request.params;
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
-    const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const isAdmin = request.user?.role === 'admin';
     const params: unknown[] = [runId];
@@ -1544,18 +1564,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       return { error: { type: 'record-not-found', message: 'Run or dataset not found' } };
     }
 
-    // Redirect to dataset items endpoint
-    const { listDatasetItems } = await import('../storage/s3.js');
-    const { items, total } = await listDatasetItems(run.rows[0].default_dataset_id, {
-      offset,
-      limit,
-    });
-
-    reply.header('x-apify-pagination-total', total);
-    reply.header('x-apify-pagination-offset', offset);
-    reply.header('x-apify-pagination-limit', limit);
-
-    return items;
+    // item_count from the LEFT JOIN is the authoritative total — without
+    // it listDatasetItems under-counts the last batch (wrong
+    // X-Apify-Pagination-Total, empty pages past the last batch's start).
+    return sendDatasetItems(
+      reply,
+      { id: run.rows[0].default_dataset_id, itemCount: run.rows[0].default_dataset_item_count },
+      request.query
+    );
   });
 
   /**
@@ -1594,6 +1610,96 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   );
 };
 
+/**
+ * Shared WHERE/ORDER/COUNT builder behind GET /v2/actor-runs and
+ * GET /v2/acts/:actorId/runs, so both list endpoints filter, paginate and
+ * order identically. Scoped to `ws` (workspace/org) when provided, otherwise `userId`.
+ */
+export async function listRuns(userId: string, q: ListRunsQuery, ws?: WorkspaceScope) {
+  const limit = q.limit ?? 50;
+  const offset = q.offset ?? 0;
+  const desc = q.desc;
+
+  const params: unknown[] = [];
+  const where: string[] = [];
+  if (ws) {
+    where.push(buildWorkspaceWhere(ws, userId, params, 'r'));
+  } else {
+    params.push(userId);
+    where.push(`r.user_id = $${params.length}`);
+  }
+  let p = params.length + 1;
+  if (q.status !== undefined) {
+    where.push(`r.status = ANY($${p++})`);
+    params.push(q.status);
+  }
+  if (q.actorId !== undefined) {
+    where.push(`r.actor_id = $${p++}`);
+    params.push(q.actorId);
+  }
+  if (q.since !== undefined) {
+    where.push(`r.created_at >= $${p++}`);
+    params.push(q.since);
+  }
+  if (q.until !== undefined) {
+    where.push(`r.created_at < $${p++}`);
+    params.push(q.until);
+  }
+  if (q.startedAfter !== undefined) {
+    where.push(`COALESCE(r.started_at, r.created_at) >= $${p++}`);
+    params.push(q.startedAfter);
+  }
+  if (q.startedBefore !== undefined) {
+    where.push(`COALESCE(r.started_at, r.created_at) <= $${p++}`);
+    params.push(q.startedBefore);
+  }
+  const whereSql = where.join(' AND ');
+
+  const [countResult, pageResult] = await Promise.all([
+    query<{ total: string }>(
+      `SELECT COUNT(*)::text AS total FROM runs r WHERE ${whereSql}`,
+      params
+    ),
+    query<RunRow>(
+      `${RUN_SELECT_WITH_DATASET_COUNT}
+       WHERE ${whereSql}
+       ORDER BY r.created_at ${desc ? 'DESC' : 'ASC'}, r.id ${desc ? 'DESC' : 'ASC'}
+       LIMIT $${p++} OFFSET $${p++}`,
+      [...params, limit, offset]
+    ),
+  ]);
+
+  const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
+
+  return {
+    total,
+    count: pageResult.rows.length,
+    offset,
+    limit,
+    desc,
+    items: pageResult.rows.map(formatRun),
+  };
+}
+
+async function queueAbortedWebhooks(client: pg.PoolClient, run: RunRow): Promise<void> {
+  const eventType = 'ACTOR.RUN.ABORTED';
+  const webhooks = await client.query<{ id: string }>(
+    `SELECT id FROM webhooks
+     WHERE is_enabled = true AND $1 = ANY(event_types)
+       AND (actor_id IS NULL OR actor_id = $2)
+       AND (run_id IS NULL OR run_id = $3)
+       AND user_id = $4`,
+    [eventType, run.actor_id, run.id, run.user_id]
+  );
+  for (const webhook of webhooks.rows) {
+    await client.query(
+      `INSERT INTO webhook_deliveries (id, webhook_id, run_id, event_type, status, attempt_count, max_attempts, next_retry_at)
+       VALUES ($1, $2, $3, $4, 'PENDING', 0, 5, NOW())`,
+      [nanoid(), webhook.id, run.id, eventType]
+    );
+  }
+}
+
 function parseOptionalBytes(value: string | number | null | undefined): number | null {
   if (value === null || value === undefined) return null;
   const parsed = typeof value === 'number' ? value : Number(value);
@@ -1601,7 +1707,7 @@ function parseOptionalBytes(value: string | number | null | undefined): number |
   return Math.trunc(parsed);
 }
 
-function formatRun(row: RunRow) {
+export function formatRun(row: RunRow) {
   const networkRxBytes = parseOptionalBytes(row.network_rx_bytes);
   const networkTxBytes = parseOptionalBytes(row.network_tx_bytes);
   const networkTotalBytes =

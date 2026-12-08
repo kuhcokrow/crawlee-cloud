@@ -6,7 +6,7 @@
  *   import { createTestApp, runMigrations, createTestUser } from './setup.js';
  */
 import Fastify, { type FastifyInstance } from 'fastify';
-import { ZodError } from 'zod';
+import { MAX_PARAM_LENGTH } from '../../src/lib/resolve-actor.js';
 import { S3Client, CreateBucketCommand, HeadBucketCommand } from '@aws-sdk/client-s3';
 
 export const TEST_CONFIG = {
@@ -43,63 +43,26 @@ export async function createTestApp(): Promise<FastifyInstance> {
   const { initS3 } = await import('../../src/storage/s3.js');
   const { initRedis } = await import('../../src/storage/redis.js');
   const { authRoutes } = await import('../../src/routes/auth.js');
-  const { actorsRoutes } = await import('../../src/routes/actors.js');
-  const { runsRoutes } = await import('../../src/routes/runs.js');
-  const { datasetsRoutes } = await import('../../src/routes/datasets.js');
-  const { keyValueStoresRoutes } = await import('../../src/routes/key-value-stores.js');
-  const { requestQueuesRoutes } = await import('../../src/routes/request-queues.js');
-  const { logsRoutes } = await import('../../src/routes/logs.js');
-  const { systemRoutes } = await import('../../src/routes/system.js');
-  const { webhooksRoutes } = await import('../../src/routes/webhooks.js');
+  const { registerV2Routes } = await import('../../src/routes/index.js');
+  const { API_BODY_LIMIT, configureHttp } = await import('../../src/http-setup.js');
 
   await initDatabase();
   await initS3();
   await initRedis();
 
-  const app = Fastify({ logger: false });
-
-  // Mirror the content-type parsers registered in src/index.ts so the test
-  // app accepts the same payloads as production (binary uploads, form bodies).
-  app.addContentTypeParser(
-    'application/x-www-form-urlencoded',
-    { parseAs: 'string' },
-    (_req, body, done) => done(null, body || {})
-  );
-  app.addContentTypeParser('text/plain', { parseAs: 'buffer' }, (_req, body, done) => {
-    done(null, body);
+  // Mirror production's maxParamLength (src/index.ts) so long
+  // `username~name` actor IDs route the same way in tests.
+  const app = Fastify({
+    logger: false,
+    bodyLimit: API_BODY_LIMIT,
+    maxParamLength: MAX_PARAM_LENGTH,
   });
-  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) =>
-    done(null, body)
-  );
 
-  // Mirror production's ZodError → 400 handler (src/index.ts). Without this,
-  // validation failures bubble up as 500s and tests can't tell a real bug from
-  // a malformed request.
-  app.setErrorHandler((error, _request, reply) => {
-    if (error instanceof ZodError) {
-      return reply.status(400).send({
-        error: {
-          type: 'validation_error',
-          message: 'Validation failed',
-          details: error.issues,
-        },
-      });
-    }
-    const statusCode = error.statusCode ?? 500;
-    return reply.status(statusCode).send({
-      error: { type: error.name, message: error.message },
-    });
-  });
+  // Same plugins, parsers, and error handler as production (src/index.ts).
+  await configureHttp(app);
 
   await authRoutes(app);
-  await app.register(actorsRoutes, { prefix: '/v2' });
-  await app.register(runsRoutes, { prefix: '/v2' });
-  await app.register(datasetsRoutes, { prefix: '/v2' });
-  await app.register(keyValueStoresRoutes, { prefix: '/v2' });
-  await app.register(requestQueuesRoutes, { prefix: '/v2' });
-  await app.register(logsRoutes, { prefix: '/v2' });
-  await app.register(systemRoutes, { prefix: '/v2' });
-  await app.register(webhooksRoutes, { prefix: '/v2' });
+  await registerV2Routes(app);
 
   await app.ready();
   return app;
@@ -114,11 +77,21 @@ export async function runMigrations(): Promise<void> {
 }
 
 /**
+ * Unique, slug-shaped username for a test user: `test-<user id>`, with
+ * the nanoid lowercased and its `_`/`-` mapped to `0` so it matches the
+ * users.username pattern.
+ */
+export function testUsername(userId: string): string {
+  return `test-${userId.toLowerCase().replace(/[^a-z0-9]/g, '0')}`;
+}
+
+/**
  * Create a test user and return a valid JWT token.
  */
 export async function createTestUser(
   email = 'test@integration.local',
-  password = 'testpassword123'
+  password = 'testpassword123',
+  username?: string
 ): Promise<{ userId: string; token: string }> {
   const { hashPassword, createToken } = await import('../../src/auth/index.js');
   const { pool } = await import('../../src/db/index.js');
@@ -128,9 +101,9 @@ export async function createTestUser(
   const passwordHash = await hashPassword(password);
 
   await pool.query(
-    `INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'user')
-     ON CONFLICT (email) DO UPDATE SET password_hash = $3 RETURNING id`,
-    [userId, email, passwordHash]
+    `INSERT INTO users (id, email, username, password_hash, role) VALUES ($1, $2, $3, $4, 'user')
+     ON CONFLICT (email) DO UPDATE SET password_hash = $4 RETURNING id`,
+    [userId, email, username ?? testUsername(userId), passwordHash]
   );
 
   const token = createToken({ userId, email, role: 'user' });
@@ -143,6 +116,8 @@ export async function createTestUser(
 export async function cleanDatabase(): Promise<void> {
   const { pool } = await import('../../src/db/index.js');
   // Order matters: child rows before parents.
+  // actors.current_version_id references actor_versions without a cascade,
+  // so it's cleared before actor_versions is emptied.
   // runs references actors/datasets/key_value_stores/request_queues with default RESTRICT,
   // so those parents must be deleted AFTER runs, not before.
   await pool.query(`
@@ -151,6 +126,7 @@ export async function cleanDatabase(): Promise<void> {
     DELETE FROM webhooks;
     DELETE FROM runs;
     DELETE FROM actor_builds;
+    UPDATE actors SET current_version_id = NULL WHERE current_version_id IS NOT NULL;
     DELETE FROM actor_versions;
     DELETE FROM requests;
     DELETE FROM request_queues;

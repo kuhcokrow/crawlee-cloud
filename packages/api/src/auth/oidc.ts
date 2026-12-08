@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { nanoid } from 'nanoid';
 import { pool } from '../db/index.js';
+import { insertWithGeneratedUsername } from './username.js';
 import { redis } from '../storage/redis.js';
 
 export interface OidcConfiguration {
@@ -448,10 +449,12 @@ export async function findOrCreateOidcUser(
   // Use a non-usable password placeholder for OIDC accounts
   const passwordHash = '!oidc';
 
-  await pool.query(
-    `INSERT INTO users (id, email, password_hash, name, role, auth_provider, oidc_sub, created_at, modified_at)
-     VALUES ($1, $2, $3, $4, $5, 'oidc', $6, NOW(), NOW())`,
-    [newId, profile.email, passwordHash, profile.name, role, profile.sub]
+  await insertWithGeneratedUsername(pool, profile.email, (username) =>
+    pool.query(
+      `INSERT INTO users (id, email, username, password_hash, name, role, auth_provider, oidc_sub, created_at, modified_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'oidc', $7, NOW(), NOW())`,
+      [newId, profile.email, username, passwordHash, profile.name, role, profile.sub]
+    )
   );
 
   return {

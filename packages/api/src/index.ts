@@ -1,120 +1,38 @@
 import Fastify from 'fastify';
-import cors from '@fastify/cors';
-import { ZodError } from 'zod';
-import compress from '@fastify/compress';
-import websocket from '@fastify/websocket';
 import { config } from './config.js';
+import { API_BODY_LIMIT, configureHttp } from './http-setup.js';
 import { enforceSecurityConfig } from './config-validator.js';
 import { initDatabase } from './db/index.js';
 import { initS3 } from './storage/s3.js';
 import { initRedis } from './storage/redis.js';
 import { authRoutes } from './routes/auth.js';
-import { actorsRoutes } from './routes/actors.js';
-import { runsRoutes } from './routes/runs.js';
-import { datasetsRoutes } from './routes/datasets.js';
-import { keyValueStoresRoutes } from './routes/key-value-stores.js';
-import { requestQueuesRoutes } from './routes/request-queues.js';
-import { logsRoutes } from './routes/logs.js';
-import { registryRoutes } from './routes/registry.js';
-import { usersRoutes } from './routes/users.js';
-import { webhooksRoutes } from './routes/webhooks.js';
-import { schedulesRoutes } from './routes/schedules.js';
-import { scalerRoutes } from './routes/scaler.js';
-import { systemRoutes } from './routes/system.js';
-import { settingsRoutes } from './routes/settings.js';
-import { organizationsRoutes } from './routes/organizations.js';
-import { tasksRoutes } from './routes/tasks.js';
-import { auditLogsRoutes } from './routes/audit-logs.js';
+import { serializeRequestForLog } from './lib/log-redact.js';
+import { registerV2Routes } from './routes/index.js';
 import { requireAdmin } from './auth/middleware.js';
 import { setupAdminUserGated } from './setup-gated.js';
 import { initScheduler } from './scheduler.js';
 import { initRetention, unregisterRetention } from './retention.js';
 import { initScaler } from './scaler/index.js';
-import { registry, httpRequestsTotal, httpRequestDuration } from './metrics.js';
+import { registry, httpRequestsTotal, httpRequestDuration, metricsRouteLabel } from './metrics.js';
 import { registerHealthRoutes } from './health.js';
 import { getApiVersion } from './version.js';
+import { isLongPollRequest } from './lib/wait-for-terminal.js';
+import { MAX_PARAM_LENGTH } from './lib/resolve-actor.js';
 
 // Validate security configuration at startup
 enforceSecurityConfig();
 
 const app = Fastify({
-  logger: { level: config.logLevel },
-  // Increase body limit for batch requests (10MB)
-  bodyLimit: 10 * 1024 * 1024,
+  // Redact secret-bearing query params (?envVars=, ?webhooks=) from request logs.
+  logger: { level: config.logLevel, serializers: { req: serializeRequestForLog } },
+  bodyLimit: API_BODY_LIMIT,
+  // Also used by createTestApp (test/integration/setup.ts). Fastify's default
+  // (100) is too short for `username~name` actor IDs.
+  maxParamLength: MAX_PARAM_LENGTH,
 });
 
-// CORS restricted to configured origins
-const allowedOrigins = config.corsOrigins
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
-await app.register(cors, {
-  origin: (origin, callback) => {
-    // Allow requests with no origin (same-origin, curl, etc.)
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error(`Origin ${origin} not allowed by CORS`), false);
-    }
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-org-id'],
-});
-
-// Enable compression/decompression (handles gzip request bodies from SDK)
-await app.register(compress, { global: true });
-
-// Enable WebSocket support for live metrics and log streaming
-await app.register(websocket);
-
-// Add content type parsers for Apify SDK compatibility
-// The SDK sends form-urlencoded for some endpoints
-app.addContentTypeParser(
-  'application/x-www-form-urlencoded',
-  { parseAs: 'string' },
-  (_req, body, done) => {
-    // For form-urlencoded, we just pass through - query params are used instead
-    done(null, body || {});
-  }
-);
-
-// Also handle text/plain for some SDK calls
-app.addContentTypeParser('text/plain', { parseAs: 'buffer' }, (_req, body, done) => {
-  done(null, body);
-});
-
-// Handle octet-stream for binary data
-app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
-  done(null, body);
-});
-
-// Global Error Handler
-app.setErrorHandler((error: any, request, reply) => {
-  if (error instanceof ZodError) {
-    return reply.status(400).send({
-      error: {
-        type: 'validation_error',
-        message: 'Validation failed',
-        details: error.issues,
-      },
-    });
-  }
-
-  // Default error handler fallback
-  // If status code is 4xx, just send it, otherwise log it
-  if (!error.statusCode || error.statusCode >= 500) {
-    request.log.error(error);
-  }
-
-  const statusCode = error.statusCode || 500;
-  reply.status(statusCode).send({
-    error: {
-      type: error.name,
-      message: error.message,
-    },
-  });
-});
+// CORS, compression, content-type parsers, global error handler
+await configureHttp(app);
 
 // Metrics collection hooks
 app.addHook('onRequest', (request, _reply, done) => {
@@ -124,13 +42,15 @@ app.addHook('onRequest', (request, _reply, done) => {
 
 app.addHook('onResponse', (request, reply, done) => {
   const startTime = (request as any).__startTime as bigint | undefined;
-  const route = request.routeOptions?.url ?? request.url;
+  const route = metricsRouteLabel(request.routeOptions?.url ?? request.url);
   const method = request.method;
   const statusCode = String(reply.statusCode);
 
   httpRequestsTotal.inc({ method, route, status_code: statusCode });
 
-  if (startTime) {
+  // Long-polls (requests `waitForFinish` actually held open) are slow on purpose; observing
+  // them would push the latency histogram for the route into the +Inf bucket.
+  if (startTime && !isLongPollRequest(request)) {
     const duration = Number(process.hrtime.bigint() - startTime) / 1e9;
     httpRequestDuration.observe({ method, route }, duration);
   }
@@ -142,22 +62,7 @@ app.addHook('onResponse', (request, reply, done) => {
 await authRoutes(app);
 
 // Register v2 API routes
-await app.register(actorsRoutes, { prefix: '/v2' });
-await app.register(runsRoutes, { prefix: '/v2' });
-await app.register(datasetsRoutes, { prefix: '/v2' });
-await app.register(keyValueStoresRoutes, { prefix: '/v2' });
-await app.register(requestQueuesRoutes, { prefix: '/v2' });
-await app.register(logsRoutes, { prefix: '/v2' });
-await app.register(registryRoutes, { prefix: '/v2' });
-await app.register(usersRoutes, { prefix: '/v2' });
-await app.register(webhooksRoutes, { prefix: '/v2' });
-await app.register(schedulesRoutes, { prefix: '/v2' });
-await app.register(scalerRoutes, { prefix: '/v2' });
-await app.register(systemRoutes, { prefix: '/v2' });
-await app.register(settingsRoutes, { prefix: '/v2' });
-await app.register(organizationsRoutes, { prefix: '/v2' });
-await app.register(tasksRoutes, { prefix: '/v2' });
-await app.register(auditLogsRoutes, { prefix: '/v2' });
+await registerV2Routes(app);
 
 // Health check routes (liveness + readiness)
 registerHealthRoutes(app);

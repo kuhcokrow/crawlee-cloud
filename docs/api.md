@@ -69,6 +69,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 Pass `?download=1` to stream the entire dataset as a single JSON array file (attachment disposition) — same zero-materialization path.
 
+`fields=a,b` keeps only those top-level keys, `omit=a,b` drops keys, and `desc=1` returns the newest items first (with `offset` counted from the end), as on Apify. They apply to all three read modes and to `GET /v2/actor-runs/{id}/dataset/items`.
+
 ---
 
 ## Key-Value Stores
@@ -134,15 +136,35 @@ The lock endpoint (`POST .../head/lock`) supports distributed crawling. Paramete
 
 Manage Actor definitions.
 
-| Method   | Endpoint                 | Description                      |
-| -------- | ------------------------ | -------------------------------- |
-| `GET`    | `/v2/acts`               | List all Actors                  |
-| `POST`   | `/v2/acts`               | Create an Actor                  |
-| `GET`    | `/v2/acts/{id}`          | Get Actor details                |
-| `PUT`    | `/v2/acts/{id}`          | Update an Actor                  |
-| `DELETE` | `/v2/acts/{id}`          | Delete an Actor                  |
-| `POST`   | `/v2/acts/{id}/runs`     | Start a new run                  |
-| `POST`   | `/v2/acts/{id}/run-sync` | Run an Actor and wait for finish |
+| Method   | Endpoint                 | Description                                                       |
+| -------- | ------------------------ | ----------------------------------------------------------------- |
+| `GET`    | `/v2/acts`               | List all Actors                                                   |
+| `POST`   | `/v2/acts`               | Create an Actor                                                   |
+| `GET`    | `/v2/acts/{id}`          | Get Actor details                                                 |
+| `PUT`    | `/v2/acts/{id}`          | Update an Actor                                                   |
+| `DELETE` | `/v2/acts/{id}`          | Delete an Actor                                                   |
+| `GET`    | `/v2/acts/{id}/runs`     | List the Actor's runs                                             |
+| `POST`   | `/v2/acts/{id}/runs`     | Start a new run                                                   |
+| `POST`   | `/v2/acts/{id}/run-sync` | Start a run, returns the run (waits only with `?waitForFinish=N`) |
+| `GET`    | `/v2/store`              | Search your own Actors                                            |
+
+Every `/v2/acts/...` route is also served as `/v2/actors/...` (the path `apify-client` 2.23.4+ uses). `{id}` can be the Actor ID, its name, `username~name` or `username/name` (URL-encoded), with the username and name matched case-insensitively; another user's username is a `404`.
+
+### Starting a run
+
+As on Apify, the request body is the Actor input, and run options go in the query string: `timeout`, `memory`, `waitForFinish` (seconds; fractions are floored, values above 60 are clamped, and the response is held for at most 55 s), `webhooks` (base64 JSON array) and `envVars` (base64 JSON object of strings, a Crawlee Cloud extension).
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query": "laptops"}' \
+  "https://your-server.com/v2/acts/alice~my-actor/runs?timeout=600&memory=2048&waitForFinish=60"
+```
+
+The legacy wrapper body `{ input, timeout, memory, envVars, webhooks }` is also accepted, permanently, as a documented extension. See [Apify API compatibility](./apify-compatibility.md#run-start-contract) for the exact detection rule.
+
+### Store search
+
+`GET /v2/store` is `apify-client`'s `store().list()`, scoped to **your own** Actors: every whitespace-separated keyword in `search` must match (case-insensitively) the name, title, description, username or `username/name`; `limit` (default 10, max 100, max 10 with `includeInputSchema=1`) and `offset` (clamped at 1,000,000) paginate; `username` (case-insensitive) other than yours returns an empty list. See [Apify API compatibility](./apify-compatibility.md#store-search).
 
 ### Deleting Actors
 
@@ -161,7 +183,7 @@ Actor create/update bodies are validated with the following constraints:
 - `retryDelaySecs` — 1-3600 seconds
 - `version` — 1-64 chars, alphanumeric with `.` `_` `+` `-`
 
-The run-dispatch body (`POST /v2/acts/{id}/runs`) uses bare `timeout` and `memory` fields instead, with the same 86400-second and 16384-MB caps.
+The run-start query options `timeout` and `memory` have the same 86400-second and 16384-MB caps.
 
 ---
 
@@ -169,17 +191,19 @@ The run-dispatch body (`POST /v2/acts/{id}/runs`) uses bare `timeout` and `memor
 
 Manage source versions and Docker image builds for an Actor.
 
-| Method   | Endpoint                               | Description         |
-| -------- | -------------------------------------- | ------------------- |
-| `GET`    | `/v2/acts/{id}/versions`               | List versions       |
-| `POST`   | `/v2/acts/{id}/versions`               | Create a version    |
-| `GET`    | `/v2/acts/{id}/versions/{versionId}`   | Get version details |
-| `DELETE` | `/v2/acts/{id}/versions/{versionId}`   | Delete a version    |
-| `GET`    | `/v2/acts/{id}/builds`                 | List builds         |
-| `POST`   | `/v2/acts/{id}/builds`                 | Start a build       |
-| `GET`    | `/v2/acts/{id}/builds/{buildId}`       | Get build details   |
-| `POST`   | `/v2/acts/{id}/builds/{buildId}/abort` | Abort a build       |
-| `GET`    | `/v2/acts/{id}/builds/{buildId}/logs`  | Get build logs      |
+| Method   | Endpoint                               | Description                                    |
+| -------- | -------------------------------------- | ---------------------------------------------- |
+| `GET`    | `/v2/acts/{id}/versions`               | List versions                                  |
+| `POST`   | `/v2/acts/{id}/versions`               | Create a version                               |
+| `GET`    | `/v2/acts/{id}/versions/{versionId}`   | Get version details                            |
+| `DELETE` | `/v2/acts/{id}/versions/{versionId}`   | Delete a version                               |
+| `GET`    | `/v2/acts/{id}/builds`                 | List builds                                    |
+| `POST`   | `/v2/acts/{id}/builds`                 | Start a build                                  |
+| `GET`    | `/v2/acts/{id}/builds/default`         | Get the default build (with `actorDefinition`) |
+| `GET`    | `/v2/acts/{id}/builds/{buildId}`       | Get build details                              |
+| `GET`    | `/v2/actor-builds/{buildId}`           | Get a build by ID (with `actorDefinition`)     |
+| `POST`   | `/v2/acts/{id}/builds/{buildId}/abort` | Abort a build                                  |
+| `GET`    | `/v2/acts/{id}/builds/{buildId}/logs`  | Get build logs                                 |
 
 ---
 
@@ -190,9 +214,9 @@ Monitor Actor executions.
 | Method | Endpoint                                            | Description                                           |
 | ------ | --------------------------------------------------- | ----------------------------------------------------- |
 | `GET`  | `/v2/actor-runs`                                    | List all runs                                         |
-| `GET`  | `/v2/actor-runs/{id}`                               | Get run status                                        |
+| `GET`  | `/v2/actor-runs/{id}`                               | Get run status (`?waitForFinish=N` long-polls ≤ 55 s) |
 | `PUT`  | `/v2/actor-runs/{id}`                               | Update run status                                     |
-| `POST` | `/v2/actor-runs/{id}/abort`                         | Abort a running Actor                                 |
+| `POST` | `/v2/actor-runs/{id}/abort`                         | Abort a run (a finished run is returned unchanged)    |
 | `POST` | `/v2/actor-runs/{id}/resurrect`                     | Resurrect a failed run                                |
 | `GET`  | `/v2/actor-runs/{id}/logs`                          | Get run logs                                          |
 | `POST` | `/v2/actor-runs/{id}/logs`                          | Append log entry                                      |
@@ -211,8 +235,8 @@ These endpoints power the dashboard and are safe to use from custom tooling, but
 | `POST` | `/v2/actor-runs/{id}/rerun`    | Rerun a terminal (`FAILED`/`ABORTED`/`TIMED-OUT`) run as a **new** run (since 1.7.0): fresh id and storages, the origin's INPUT bytes, timeout/memory, per-run webhooks, and (within their 24h TTL) envVars are copied; `originRunId` links back to the first run in the chain. The origin row is untouched. `409 input-not-found` when retention already reaped the origin's INPUT; `409 rerun-already-active` when a rerun (or runner auto-retry) of the same chain is already queued or running — one active clone per chain, enforced transactionally via a per-chain advisory lock that the runner's auto-retry path takes too, so a manual rerun and an infra retry can't both win. Prefer this over `resurrect` whenever a webhook consumer keys on the run id. |
 | `GET`  | `/v2/actor-runs/stats`         | Aggregate status counters (total, running, succeeded, failed) plus failures in the last 24h, in one indexed query.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GET`  | `/v2/actor-runs/histogram`     | Hour-bucketed run counts (`?hours=24`) for the dashboard throughput chart; server-side aggregation, bounded response.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `GET`  | `/v2/actor-runs/{id}/cost`     | Cost analysis for one finished run (since 1.3.0): your cost via actual-overlap droplet attribution, an Apify compute-unit estimate, savings %, and the inputs behind the numbers. `400 run-not-finished` before terminal status. Computed on read, never persisted.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `GET`  | `/v2/actor-runs/costs?ids=a,b` | Batch your-cost for up to 50 runs (since 1.4.0), answered in two set-based queries. Returns `{ data: { costs: { [runId]: { yourCostUsd } } } }` where `yourCostUsd` is `0` for self-hosted runs and `null` when attribution was never recorded. Unknown, other-user, and non-terminal ids are silently omitted; >50 ids is a `400`.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET`  | `/v2/actor-runs/{id}/cost`     | Cost analysis for one finished run (since 1.3.0): your cost via actual-overlap droplet attribution, an Apify compute-unit estimate, savings %, and the inputs behind the numbers. `yourCostUsd` and `savingsPct` are `null` when no runner price was recorded (`inputs.runnerPriceHourly` `null`), as on a self-hosted runner without `RUNNER_PRICE_HOURLY`. `400 run-not-finished` before terminal status. Computed on read, never persisted.                                                                                                                                                                                                                                                                                                                         |
+| `GET`  | `/v2/actor-runs/costs?ids=a,b` | Batch your-cost for up to 50 runs (since 1.4.0), answered in two set-based queries. Returns `{ data: { costs: { [runId]: { yourCostUsd, runnerProvider } } } }`. `yourCostUsd` is `null` when no runner price was recorded for the run; `runnerProvider` is the provider the runner recorded (`local-docker` by default), or `null` if none was. Unknown, other-user, and non-terminal ids are silently omitted; >50 ids is a `400`.                                                                                                                                                                                                                                                                                                                                   |
 
 ### Run Status Values
 
@@ -300,6 +324,8 @@ Run Actors automatically on a cron schedule.
 | `GET`  | `/v2/users/me/limits` | Get account limits                        |
 | `PUT`  | `/v2/users/me`        | Update current user (e.g. proxy password) |
 
+`GET /v2/users/me` returns `username` (a URL-safe slug such as `alice`, used in `username/actor-name`) and `email` as separate fields. Before the MCP release `username` held the email.
+
 `GET /v2/users/me` uses optional authentication: unauthenticated callers receive an anonymous stub instead of a `401`. The Apify SDK calls this endpoint to resolve the proxy password (`data.proxy.password`) when `APIFY_PROXY_PASSWORD` is not set in the container environment.
 
 ---
@@ -360,6 +386,8 @@ Invalid request bodies return a 400 with Zod validation details:
 ```
 
 Error types are lowercase kebab-case (e.g. `record-not-found`, `actor-has-runs`) — this casing is load-bearing for `apify-client` compatibility, whose `catchNotFoundOrThrow` helper matches `record-not-found` exactly. The one exception is Zod validation failures, which use `validation_error` as shown above.
+
+A route that does not exist returns `404` with type `page-not-found` (`"message": "Route GET /v2/nope not found"`), not `record-not-found`, so `apify-client` reports it as an error instead of a missing record.
 
 | HTTP Code | Description                     |
 | --------- | ------------------------------- |

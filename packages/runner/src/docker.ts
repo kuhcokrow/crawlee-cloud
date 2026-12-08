@@ -14,6 +14,8 @@ import { Redis } from 'ioredis';
 import { config, type ImagePullPolicy } from './config.js';
 import { getDiskUsageRatio } from './heartbeat.js';
 import { waitWithTimeout } from './wait.js';
+import { logClientErrors } from './client-errors.js';
+import { isUnderPrefix, resolveRegistryAuth } from './registry-auth.js';
 
 let warnedAboutDarwinTranslate = false;
 
@@ -117,10 +119,7 @@ const docker = new Docker({
 });
 
 // Redis for log streaming
-const redis = new Redis(config.redisUrl);
-redis.on('error', (err) => {
-  console.warn(`[Runner/Docker] Redis error: ${err.message}`);
-});
+const redis = logClientErrors(new Redis(config.redisUrl), 'redis-logs');
 
 // ---- Image pull coordination & LRU tracking ----
 
@@ -169,9 +168,7 @@ export function isImmutableImageRef(image: string): boolean {
  * Uses boundary-aware prefix matching rather than loose `.includes()`.
  */
 export function isConfiguredRegistryImage(image: string, registry: string): boolean {
-  const normalized = registry.trim().replace(/\/+$/, '');
-  if (!normalized) return false;
-  return image === normalized || image.startsWith(`${normalized}/`);
+  return isUnderPrefix(image, registry.trim());
 }
 
 /**
@@ -820,20 +817,10 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   };
 }
 
-/** Registry auth for docker pull (only sent when pulling from the configured registry host). */
-function getRegistryAuth(
-  image: string
-): { authconfig?: { username: string; password: string; serveraddress: string } } | undefined {
-  if (!config.imageRegistry || !config.imageRegistryToken) return undefined;
-  const serveraddress = config.imageRegistry.split('/')[0] || '';
-  if (!serveraddress || !image.startsWith(`${serveraddress}/`)) return undefined;
-  return {
-    authconfig: {
-      username: config.imageRegistryUser || 'github',
-      password: config.imageRegistryToken,
-      serveraddress,
-    },
-  };
+/** Registry auth for docker pull, resolved per image (see registry-auth.ts). */
+async function getRegistryAuth(image: string) {
+  const authconfig = await resolveRegistryAuth(image, { env: config });
+  return authconfig ? { authconfig } : undefined;
 }
 
 /** A single JSON frame from docker's pull progress stream. */
@@ -1054,11 +1041,13 @@ export async function pullImageIfNeeded(
     return;
   }
 
-  const auth = getRegistryAuth(image);
   const pullOnce: (img: string) => Promise<void> =
     deps.pullOnceFn ??
-    ((img: string) =>
-      new Promise<void>((resolve, reject) => {
+    (async (img: string) => {
+      // Resolved at pull time, so credential-helper tokens (ECR, GCP) are fresh
+      // (and stays inside pullPromise so inFlightPulls registration remains synchronous).
+      const auth = await getRegistryAuth(img);
+      await new Promise<void>((resolve, reject) => {
         const pullOpts = auth || {};
         void client.pull(
           img,
@@ -1076,7 +1065,8 @@ export async function pullImageIfNeeded(
             followPull(client.modem as PullModem, stream).then(resolve, reject);
           }
         );
-      }));
+      });
+    });
 
   const waiters = new Set<() => boolean>([waiterAbortCheck]);
   inFlightWaiters.set(image, waiters);

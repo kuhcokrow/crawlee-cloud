@@ -16,6 +16,7 @@ import {
   buildResourceAccessWhere,
 } from '../auth/workspace.js';
 import { recordAuditLog } from '../lib/audit.js';
+import { resolveAccessibleActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 
 interface ScheduleRow {
   id: string;
@@ -54,22 +55,16 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
     await requireWorkspaceRole(request, ws.orgId, 'member');
 
     const isAdmin = request.user?.role === 'admin';
-    const checkParams: unknown[] = [data.actorId];
-    const accessWhere = buildResourceAccessWhere(request.user!.id, isAdmin, checkParams);
+    // Verify actor exists and is accessible (ID, name, or username~name)
+    const actor = await resolveAccessibleActor(data.actorId, request.user!.id, isAdmin);
 
-    // Verify actor exists and is accessible
-    const actor = await query<{ id: string; org_id: string | null }>(
-      `SELECT id, org_id FROM actors WHERE (id = $1 OR name = $1) AND ${accessWhere}`,
-      checkParams
-    );
-
-    if (!actor.rows[0]) {
+    if (!actor) {
       reply.status(404);
-      return { error: { type: 'record-not-found', message: 'Actor not found' } };
+      return ACTOR_NOT_FOUND;
     }
 
-    const actorId = actor.rows[0].id;
-    const targetOrgId = ws.orgId || actor.rows[0].org_id || null;
+    const actorId = actor.id;
+    const targetOrgId = ws.orgId || actor.org_id || null;
 
     let nextRunAt: Date;
     try {
@@ -189,23 +184,14 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
 
     // If actorId is being changed, verify new actor belongs to workspace
     if (updates.actorId !== undefined) {
-      const actorCheckParams: unknown[] = [updates.actorId];
-      const actorAccessWhere = buildResourceAccessWhere(
-        request.user!.id,
-        isAdmin,
-        actorCheckParams
-      );
-      const actor = await query<{ id: string }>(
-        `SELECT id FROM actors WHERE (id = $1 OR name = $1) AND ${actorAccessWhere}`,
-        actorCheckParams
-      );
+      const actor = await resolveAccessibleActor(updates.actorId, request.user!.id, isAdmin);
 
-      if (!actor.rows[0]) {
+      if (!actor) {
         reply.status(404);
-        return { error: { type: 'record-not-found', message: 'Actor not found' } };
+        return ACTOR_NOT_FOUND;
       }
 
-      updates.actorId = actor.rows[0].id;
+      updates.actorId = actor.id;
     }
 
     const needsRecompute =
