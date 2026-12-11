@@ -1,7 +1,7 @@
 'use client';
 
 import { formatDateTime, formatTime } from '@/lib/timezone';
-import { useEffect, useMemo, useRef, useState, Suspense } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
   AlertTriangle,
@@ -108,7 +108,7 @@ function RunDetail() {
     'ALL'
   );
   const [logSearch, setLogSearch] = useState('');
-  const [followLogs, setFollowLogs] = useState(true);
+  const [autoScroll, setAutoScroll] = useState(false);
   const [wrapLines, setWrapLines] = useState(true);
   const [consoleFullscreen, setConsoleFullscreen] = useState(false);
 
@@ -125,7 +125,6 @@ function RunDetail() {
   } | null>(null);
 
   const logScrollRef = useRef<HTMLDivElement>(null);
-  const logsEndRef = useRef<HTMLDivElement>(null);
   const firstErrorRef = useRef<HTMLDivElement>(null);
 
   /*
@@ -271,7 +270,7 @@ function RunDetail() {
     setDeliveriesByWebhook({});
     setLogLevelFilter('ALL');
     setLogSearch('');
-    setFollowLogs(true);
+    setAutoScroll(false);
     setShowSaveTask(false);
     setInspectedOutputRow(null);
   }, [id]);
@@ -393,28 +392,35 @@ function RunDetail() {
     [filteredLogs]
   );
 
-  // Auto-scroll log tail only while followLogs is enabled and no active filter/search
+  const scrollLogToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const el = logScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, []);
+
+  // Auto-scroll inside the log pane only when the user explicitly toggles auto-scroll ON
+  // and no level/search filter is active. Uses container scrollTo (never scrollIntoView)
+  // so the page viewport itself never jumps.
   useEffect(() => {
     if (
       tab === 'logs' &&
-      followLogs &&
+      autoScroll &&
       run &&
       !TERMINAL.has(run.status) &&
       logLevelFilter === 'ALL' &&
       logSearch.trim() === ''
     ) {
-      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      scrollLogToBottom('smooth');
     }
-  }, [logs, tab, followLogs, run, logLevelFilter, logSearch]);
+  }, [logs, tab, autoScroll, run, logLevelFilter, logSearch, scrollLogToBottom]);
 
   function handleLogScroll() {
     const el = logScrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distFromBottom > 48) {
-      if (followLogs) setFollowLogs(false);
-    } else if (!followLogs) {
-      setFollowLogs(true);
+    // Pause auto-scroll if the user scrolls up manually, but never silently re-enable it.
+    if (autoScroll && distFromBottom > 48) {
+      setAutoScroll(false);
     }
   }
 
@@ -871,36 +877,33 @@ function RunDetail() {
                             : `${logTotal.toLocaleString()} lines`}
                       </span>
                     )}
-                    {isLive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFollowLogs((v) => {
-                            const next = !v;
-                            if (next) {
-                              setTimeout(
-                                () => logsEndRef.current?.scrollIntoView({ behavior: 'smooth' }),
-                                20
-                              );
-                            }
-                            return next;
-                          });
-                        }}
-                        title={
-                          followLogs
-                            ? 'Auto-scroll enabled (click to pause)'
-                            : 'Auto-scroll paused (click to follow)'
-                        }
-                        className={cn(
-                          'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[9px] uppercase transition-colors',
-                          followLogs
-                            ? 'border-signal/50 text-signal bg-signal/10'
-                            : 'border-border text-muted-foreground hover:text-foreground'
-                        )}
-                      >
-                        <ArrowDown className="h-2.5 w-2.5" /> {followLogs ? 'follow' : 'paused'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      aria-pressed={autoScroll}
+                      onClick={() => {
+                        setAutoScroll((v) => {
+                          const next = !v;
+                          if (next) {
+                            setTimeout(() => scrollLogToBottom('smooth'), 20);
+                          }
+                          return next;
+                        });
+                      }}
+                      title={
+                        autoScroll
+                          ? 'Auto-scroll is ON (click to turn off)'
+                          : 'Auto-scroll is OFF (click to follow new logs)'
+                      }
+                      className={cn(
+                        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[9px] uppercase transition-colors',
+                        autoScroll
+                          ? 'border-signal/50 text-signal bg-signal/10'
+                          : 'border-border text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      <ArrowDown className="h-2.5 w-2.5" />{' '}
+                      {autoScroll ? 'auto-scroll: on' : 'auto-scroll: off'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setWrapLines((w) => !w)}
@@ -1011,17 +1014,13 @@ function RunDetail() {
                           </div>
                         );
                       })}
-                      <div ref={logsEndRef} />
                     </div>
                   )}
                 </div>
-                {!followLogs && filteredLogs.length > 10 && (
+                {!autoScroll && filteredLogs.length > 10 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setFollowLogs(true);
-                      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-                    }}
+                    onClick={() => scrollLogToBottom('smooth')}
                     className="absolute bottom-3 right-4 z-10 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-sm bg-card border border-signal/60 text-signal shadow-lg font-mono text-[10px] uppercase tracking-wider hover:bg-signal hover:text-background transition-colors"
                   >
                     <ArrowDown className="h-3 w-3" /> jump to bottom

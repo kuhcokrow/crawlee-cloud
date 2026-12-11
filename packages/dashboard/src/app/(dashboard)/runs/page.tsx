@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   Activity,
   Ban,
+  Calendar,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   RotateCcw,
   RotateCw,
   Search,
+  X,
 } from 'lucide-react';
 import { AppLink } from '@/components/app-link';
 import { StatusChip } from '@/components/ui/badge';
@@ -32,6 +34,16 @@ import {
 import { isUnpricedRunner, money } from '@/lib/cost-share';
 import { FETCH_ALL_LIMIT, PAGE_SIZE } from '@/lib/constants';
 import { RERUNNABLE, bulkRerunTargets } from '@/lib/rerun-targets';
+import {
+  TIME_RANGE_OPTIONS,
+  isValidIsoDatetime,
+  isoToLocalInput,
+  localInputToIso,
+  parseTimeRangePreset,
+  resolveTimeBounds,
+  type TimeRangePreset,
+} from '@/lib/run-time-filter';
+import { formatDateTime, getTimeZoneLabel } from '@/lib/timezone';
 import { cn, formatBytes } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm';
 import { useToast } from '@/components/ui/toast';
@@ -43,12 +55,12 @@ import { useToast } from '@/components/ui/toast';
   grows fast enough that client-side fetch-everything-then-filter would lie
   to the operator about what they're seeing past the first page. So:
 
-    - status & actor filter → server-side (indexed, returns real total)
-    - pagination (prev/next)→ server-side (offset + limit)
-    - search box            → client-side, scoped to the current page
-                              and labeled as such, to set the right
-                              expectation
-    - status counts         → one COUNT query per group, in parallel
+    - status, actor & time filter → server-side (indexed, returns real total)
+    - pagination (prev/next)      → server-side (offset + limit)
+    - search box                  → client-side, scoped to the current page
+                                    and labeled as such, to set the right
+                                    expectation
+    - status counts               → one COUNT query per group, in parallel
 
   The page header always surfaces "showing X–Y of Z" so a half-loaded view
   can't be mistaken for "all the data".
@@ -120,9 +132,22 @@ function RunsPageContent() {
   const searchParams = useSearchParams();
 
   // URL-synced filters so operators can share/bookmark filtered views
-  // (e.g. `/runs?status=failed&actorId=abc123`) and navigate back cleanly.
+  // (e.g. `/runs?status=failed&actorId=abc123&range=24h`) and navigate back cleanly.
   const statusFilter = parseStatusGroup(searchParams.get('status'));
   const actorFilter = searchParams.get('actorId') ?? '';
+  const rawSince = searchParams.get('since');
+  const rawUntil = searchParams.get('until');
+  const customSince = isValidIsoDatetime(rawSince) ? rawSince : '';
+  const customUntil = isValidIsoDatetime(rawUntil) ? rawUntil : '';
+  const timeRange = parseTimeRangePreset(
+    searchParams.get('range'),
+    Boolean(customSince || customUntil)
+  );
+  const isCustomRangeInvalid =
+    timeRange === 'custom' &&
+    Boolean(customSince) &&
+    Boolean(customUntil) &&
+    +new Date(customSince) > +new Date(customUntil);
 
   const [items, setItems] = useState<Run[]>([]);
   const [total, setTotal] = useState(0);
@@ -169,12 +194,49 @@ function RunsPageContent() {
     });
   }, [items, actors, q]);
 
-  function updateFilters(nextStatus: StatusGroup, nextActorId: string) {
+  const tzLabel = useMemo(() => getTimeZoneLabel(), []);
+  const customFromInput = useMemo(() => isoToLocalInput(customSince), [customSince]);
+  const customToInput = useMemo(() => isoToLocalInput(customUntil), [customUntil]);
+
+  function updateFilters(patch: {
+    status?: StatusGroup;
+    actorId?: string;
+    range?: TimeRangePreset;
+    since?: string;
+    until?: string;
+  }) {
+    const nextStatus = patch.status ?? statusFilter;
+    const nextActorId = patch.actorId ?? actorFilter;
+    const nextRange = patch.range ?? timeRange;
+    const nextSince =
+      nextRange === 'custom' ? (patch.since !== undefined ? patch.since : customSince) : '';
+    const nextUntil =
+      nextRange === 'custom' ? (patch.until !== undefined ? patch.until : customUntil) : '';
+
     const params = new URLSearchParams(searchParams.toString());
     if (nextStatus === 'all') params.delete('status');
     else params.set('status', nextStatus);
+
     if (!nextActorId) params.delete('actorId');
     else params.set('actorId', nextActorId);
+
+    if (nextRange === 'all') {
+      params.delete('range');
+      params.delete('since');
+      params.delete('until');
+    } else {
+      params.set('range', nextRange);
+      if (nextRange === 'custom') {
+        if (nextSince) params.set('since', nextSince);
+        else params.delete('since');
+        if (nextUntil) params.set('until', nextUntil);
+        else params.delete('until');
+      } else {
+        params.delete('since');
+        params.delete('until');
+      }
+    }
+
     const qs = params.toString();
     router.replace(qs ? `${pathname}?${qs}` : pathname);
   }
@@ -188,12 +250,36 @@ function RunsPageContent() {
    * they actually initiated.
    */
   const loadPage = useCallback(
-    async (group: StatusGroup, off: number, actorId: string, silent = false) => {
+    async (
+      group: StatusGroup,
+      off: number,
+      actorId: string,
+      range: TimeRangePreset,
+      sinceIso: string,
+      untilIso: string,
+      silent = false
+    ) => {
+      if (range === 'custom' && sinceIso && untilIso && +new Date(sinceIso) > +new Date(untilIso)) {
+        if (!silent) {
+          setItems([]);
+          setTotal(0);
+          setOffset(0);
+          setLoading(false);
+        }
+        return;
+      }
       if (!silent) setLoading(true);
       const actorParam = actorId || undefined;
+      const { since, until } = resolveTimeBounds(range, sinceIso, untilIso);
       try {
         if (group === 'all') {
-          const page = await listRuns({ limit: PAGE_SIZE, offset: off, actorId: actorParam });
+          const page = await listRuns({
+            limit: PAGE_SIZE,
+            offset: off,
+            actorId: actorParam,
+            since,
+            until,
+          });
           setItems(page.items);
           setTotal(page.total);
           setOffset(page.offset);
@@ -201,7 +287,14 @@ function RunsPageContent() {
           const statuses = STATUS_GROUPS[group];
           const pages = await Promise.all(
             statuses.map((s) =>
-              listRuns({ status: s, limit: PAGE_SIZE, offset: off, actorId: actorParam })
+              listRuns({
+                status: s,
+                limit: PAGE_SIZE,
+                offset: off,
+                actorId: actorParam,
+                since,
+                until,
+              })
             )
           );
           // Merge multi-status pages by created_at desc, take first PAGE_SIZE.
@@ -227,14 +320,24 @@ function RunsPageContent() {
   );
 
   /** One lightweight COUNT request per chip — limit=1 keeps the page payload tiny. */
-  async function loadCounts(actorId: string) {
+  async function loadCounts(
+    actorId: string,
+    range: TimeRangePreset,
+    sinceIso: string,
+    untilIso: string
+  ) {
+    if (range === 'custom' && sinceIso && untilIso && +new Date(sinceIso) > +new Date(untilIso)) {
+      setCounts({ all: 0, queued: 0, running: 0, succeeded: 0, failed: 0, aborted: 0 });
+      return;
+    }
     const actorParam = actorId || undefined;
-    const allP = listRuns({ limit: 1, actorId: actorParam });
+    const { since, until } = resolveTimeBounds(range, sinceIso, untilIso);
+    const allP = listRuns({ limit: 1, actorId: actorParam, since, until });
     const groupPs: Array<Promise<{ key: StatusGroup; total: number }>> = (
       Object.entries(STATUS_GROUPS) as Array<[Exclude<StatusGroup, 'all'>, Run['status'][]]>
     ).map(async ([key, statuses]) => {
       const subs = await Promise.all(
-        statuses.map((s) => listRuns({ status: s, limit: 1, actorId: actorParam }))
+        statuses.map((s) => listRuns({ status: s, limit: 1, actorId: actorParam, since, until }))
       );
       return { key, total: subs.reduce((acc, p) => acc + p.total, 0) };
     });
@@ -264,8 +367,8 @@ function RunsPageContent() {
   async function refresh(silent = false) {
     try {
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, silent),
-        loadCounts(actorFilter),
+        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, silent),
+        loadCounts(actorFilter, timeRange, customSince, customUntil),
         loadActors(),
       ]);
     } catch (err) {
@@ -280,7 +383,15 @@ function RunsPageContent() {
    * what the operator is actively watching — the runs page.
    */
   async function pollTick() {
-    await loadPage(statusFilter, offset, actorFilter, /* silent */ true);
+    await loadPage(
+      statusFilter,
+      offset,
+      actorFilter,
+      timeRange,
+      customSince,
+      customUntil,
+      /* silent */ true
+    );
   }
 
   /**
@@ -306,8 +417,8 @@ function RunsPageContent() {
       markRerunDone(run);
       toast.success('Rerun started');
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, true),
-        loadCounts(actorFilter),
+        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
+        loadCounts(actorFilter, timeRange, customSince, customUntil),
       ]);
     } catch (err) {
       toast.error('Failed to rerun', { description: (err as Error).message });
@@ -354,7 +465,10 @@ function RunsPageContent() {
           .join(', ')} — input may be reaped or a rerun of that run is already active.`,
       });
     }
-    await Promise.all([loadPage(statusFilter, offset, actorFilter, true), loadCounts(actorFilter)]);
+    await Promise.all([
+      loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
+      loadCounts(actorFilter, timeRange, customSince, customUntil),
+    ]);
   }
 
   async function handleAbortOne(run: Run) {
@@ -375,8 +489,8 @@ function RunsPageContent() {
       await abortRun(id);
       toast.success('Run aborted');
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, true),
-        loadCounts(actorFilter),
+        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
+        loadCounts(actorFilter, timeRange, customSince, customUntil),
       ]);
     } catch (err) {
       toast.error('Failed to abort run', { description: (err as Error).message });
@@ -418,8 +532,8 @@ function RunsPageContent() {
         });
       }
       await Promise.all([
-        loadPage(statusFilter, offset, actorFilter, true),
-        loadCounts(actorFilter),
+        loadPage(statusFilter, offset, actorFilter, timeRange, customSince, customUntil, true),
+        loadCounts(actorFilter, timeRange, customSince, customUntil),
       ]);
     } catch (err) {
       toast.error('Failed to abort runs', { description: (err as Error).message });
@@ -449,11 +563,11 @@ function RunsPageContent() {
     };
   }, [toast]);
 
-  // Reload status chip counts whenever the actor filter changes.
+  // Reload status chip counts whenever the actor or time filter changes.
   useEffect(() => {
     let alive = true;
     void Promise.resolve()
-      .then(() => loadCounts(actorFilter))
+      .then(() => loadCounts(actorFilter, timeRange, customSince, customUntil))
       .catch((err: unknown) => {
         if (!alive) return;
         toast.error('Failed to load run counts', {
@@ -463,18 +577,20 @@ function RunsPageContent() {
     return () => {
       alive = false;
     };
-  }, [actorFilter, toast]);
+  }, [actorFilter, timeRange, customSince, customUntil, toast]);
 
-  // Status or actor filter changed (or initial mount): jump to page 0 and refetch.
+  // Status, actor, or time filter changed (or initial mount): jump to page 0 and refetch.
   useEffect(() => {
     let cancelled = false;
     void Promise.resolve().then(() => {
-      if (!cancelled) return loadPage(statusFilter, 0, actorFilter);
+      if (!cancelled) {
+        return loadPage(statusFilter, 0, actorFilter, timeRange, customSince, customUntil);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [statusFilter, actorFilter, loadPage]);
+  }, [statusFilter, actorFilter, timeRange, customSince, customUntil, loadPage]);
 
   // Live updates: re-fetch the current page every POLL_RUNS_MS via pollTick.
   const pollTickRef = useRef(pollTick);
@@ -530,6 +646,7 @@ function RunsPageContent() {
 
   const rerunnableOnPage = bulkRerunTargets(filtered, rerunDoneIds, rerunningIds).length;
   const activeCount = counts.running + counts.queued;
+  const hasActiveFilters = statusFilter !== 'all' || Boolean(actorFilter) || timeRange !== 'all';
 
   return (
     <div className="space-y-6">
@@ -595,83 +712,148 @@ function RunsPageContent() {
         </div>
       </div>
 
-      {/* Filter bar — search is in-page only; actor & status chips drive the server query. */}
-      <div className="flex flex-col xl:flex-row xl:items-center gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
-          <div className="relative max-w-md flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="search the current page (id / actor)"
-              className="w-full h-9 pl-9 pr-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
-            />
-          </div>
-          <select
-            value={actorFilter}
-            onChange={(e) => updateFilters(statusFilter, e.target.value)}
-            aria-label="Filter runs by actor"
-            className="h-9 px-2.5 rounded-sm border border-border bg-input text-[12px] font-mono text-foreground focus:outline-none focus:border-signal/50 sm:w-52 shrink-0"
-          >
-            <option value="">All actors</option>
-            {actorFilter && !actors[actorFilter] && (
-              <option value={actorFilter}>{actorFilter.slice(0, 12)}</option>
-            )}
-            {sortedActors.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.title || a.name}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="flex items-center gap-1 overflow-x-auto">
-          {(
-            [
-              { id: 'all', label: 'All', tone: '' },
-              { id: 'queued', label: 'Queued', tone: 'warn' },
-              { id: 'running', label: 'Running', tone: 'info' },
-              { id: 'succeeded', label: 'Succeeded', tone: 'signal' },
-              { id: 'failed', label: 'Failed', tone: 'fail' },
-              { id: 'aborted', label: 'Aborted', tone: 'warn' },
-            ] as {
-              id: StatusGroup;
-              label: string;
-              tone: '' | 'info' | 'signal' | 'fail' | 'warn';
-            }[]
-          ).map((f) => {
-            const isOn = statusFilter === f.id;
-            const count = counts[f.id];
-            const toneActive =
-              f.tone === 'info'
-                ? 'border-info/50 bg-info/10 text-info'
-                : f.tone === 'signal'
-                  ? 'border-signal/50 bg-signal/10 text-signal'
-                  : f.tone === 'fail'
-                    ? 'border-fail/50 bg-fail/10 text-fail'
-                    : f.tone === 'warn'
-                      ? 'border-warn/50 bg-warn/10 text-warn'
-                      : 'border-border bg-secondary text-foreground';
-            return (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => updateFilters(f.id, actorFilter)}
+      {/* Filter bar — search is in-page only; actor, time & status chips drive the server query. */}
+      <div className="space-y-2.5">
+        <div className="flex flex-col xl:flex-row xl:items-center gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
+            <div className="relative max-w-md flex-1">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="search the current page (id / actor)"
+                className="w-full h-9 pl-9 pr-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
+              />
+            </div>
+            <select
+              value={actorFilter}
+              onChange={(e) => updateFilters({ actorId: e.target.value })}
+              aria-label="Filter runs by actor"
+              className="h-9 px-2.5 rounded-sm border border-border bg-input text-[12px] font-mono text-foreground focus:outline-none focus:border-signal/50 sm:w-48 shrink-0"
+            >
+              <option value="">All actors</option>
+              {actorFilter && !actors[actorFilter] && (
+                <option value={actorFilter}>{actorFilter.slice(0, 12)}</option>
+              )}
+              {sortedActors.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.title || a.name}
+                </option>
+              ))}
+            </select>
+            <div className="relative sm:w-44 shrink-0">
+              <Calendar className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <select
+                value={timeRange}
+                onChange={(e) => updateFilters({ range: e.target.value as TimeRangePreset })}
+                aria-label="Filter runs by time"
                 className={cn(
-                  'h-8 px-3 inline-flex items-center gap-2 text-[12px] font-mono uppercase tracking-wider rounded-sm border transition-colors shrink-0',
-                  isOn
-                    ? toneActive
-                    : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60'
+                  'w-full h-9 pl-8 pr-2.5 rounded-sm border bg-input text-[12px] font-mono text-foreground focus:outline-none focus:border-signal/50',
+                  timeRange !== 'all' ? 'border-signal/50' : 'border-border'
                 )}
               >
-                <span>{f.label}</span>
-                <span className="font-mono text-[10px] tnum opacity-70">
-                  {count.toLocaleString()}
-                </span>
-              </button>
-            );
-          })}
+                {TIME_RANGE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 overflow-x-auto">
+            {(
+              [
+                { id: 'all', label: 'All', tone: '' },
+                { id: 'queued', label: 'Queued', tone: 'warn' },
+                { id: 'running', label: 'Running', tone: 'info' },
+                { id: 'succeeded', label: 'Succeeded', tone: 'signal' },
+                { id: 'failed', label: 'Failed', tone: 'fail' },
+                { id: 'aborted', label: 'Aborted', tone: 'warn' },
+              ] as {
+                id: StatusGroup;
+                label: string;
+                tone: '' | 'info' | 'signal' | 'fail' | 'warn';
+              }[]
+            ).map((f) => {
+              const isOn = statusFilter === f.id;
+              const count = counts[f.id];
+              const toneActive =
+                f.tone === 'info'
+                  ? 'border-info/50 bg-info/10 text-info'
+                  : f.tone === 'signal'
+                    ? 'border-signal/50 bg-signal/10 text-signal'
+                    : f.tone === 'fail'
+                      ? 'border-fail/50 bg-fail/10 text-fail'
+                      : f.tone === 'warn'
+                        ? 'border-warn/50 bg-warn/10 text-warn'
+                        : 'border-border bg-secondary text-foreground';
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => updateFilters({ status: f.id })}
+                  className={cn(
+                    'h-8 px-3 inline-flex items-center gap-2 text-[12px] font-mono uppercase tracking-wider rounded-sm border transition-colors shrink-0',
+                    isOn
+                      ? toneActive
+                      : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60'
+                  )}
+                >
+                  <span>{f.label}</span>
+                  <span className="font-mono text-[10px] tnum opacity-70">
+                    {count.toLocaleString()}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        {/* Custom datetime range controls */}
+        {timeRange === 'custom' && (
+          <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-sm border border-border bg-secondary/30 font-mono text-[11px]">
+            <span className="text-muted-foreground uppercase tracking-wider">From</span>
+            <input
+              type="datetime-local"
+              value={customFromInput}
+              onChange={(e) => {
+                const iso = e.target.value ? (localInputToIso(e.target.value) ?? '') : '';
+                updateFilters({ range: 'custom', since: iso });
+              }}
+              aria-label="Filter runs from date and time"
+              className="h-8 px-2 rounded-sm border border-border bg-input text-[12px] text-foreground focus:outline-none focus:border-signal/50"
+            />
+            <span className="text-muted-foreground uppercase tracking-wider">To</span>
+            <input
+              type="datetime-local"
+              value={customToInput}
+              onChange={(e) => {
+                const iso = e.target.value
+                  ? (localInputToIso(e.target.value, { endOfMinute: true }) ?? '')
+                  : '';
+                updateFilters({ range: 'custom', until: iso });
+              }}
+              aria-label="Filter runs until date and time"
+              className="h-8 px-2 rounded-sm border border-border bg-input text-[12px] text-foreground focus:outline-none focus:border-signal/50"
+            />
+            <span className="px-1.5 py-0.5 rounded-sm border border-border/80 text-[10px] text-muted-foreground">
+              {tzLabel}
+            </span>
+            {isCustomRangeInvalid && (
+              <span className="text-fail text-[11px]">
+                &ldquo;From&rdquo; must be earlier than &ldquo;To&rdquo;
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => updateFilters({ range: 'all', since: '', until: '' })}
+              className="ml-auto h-7 px-2 inline-flex items-center gap-1 text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground border border-border rounded-sm hover:border-signal/40"
+            >
+              <X className="h-3 w-3" /> reset
+            </button>
+          </div>
+        )}
       </div>
 
       <section className="panel">
@@ -681,15 +863,23 @@ function RunsPageContent() {
           <div className="grid-bg p-16 text-center">
             <Activity className="h-6 w-6 text-muted-foreground/40 mx-auto mb-3" />
             <p className="font-mono text-[11px] tracking-widest text-muted-foreground">
-              {statusFilter !== 'all' || actorFilter ? '[ NO MATCHING RUNS ]' : '[ NO RUNS YET ]'}
+              {hasActiveFilters ? '[ NO MATCHING RUNS ]' : '[ NO RUNS YET ]'}
             </p>
             <p className="text-[13px] text-muted-foreground mt-2">
-              {statusFilter !== 'all' || actorFilter ? (
+              {hasActiveFilters ? (
                 <>
                   No runs match the active filters.{' '}
                   <button
                     type="button"
-                    onClick={() => updateFilters('all', '')}
+                    onClick={() =>
+                      updateFilters({
+                        status: 'all',
+                        actorId: '',
+                        range: 'all',
+                        since: '',
+                        until: '',
+                      })
+                    }
                     className="text-signal hover:underline font-mono text-[12px]"
                   >
                     clear filters
@@ -723,7 +913,16 @@ function RunsPageContent() {
                   {' or '}
                   <button
                     type="button"
-                    onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE, actorFilter)}
+                    onClick={() =>
+                      void loadPage(
+                        statusFilter,
+                        offset + PAGE_SIZE,
+                        actorFilter,
+                        timeRange,
+                        customSince,
+                        customUntil
+                      )
+                    }
                     className="text-signal hover:underline font-mono text-[12px]"
                   >
                     next page
@@ -846,11 +1045,18 @@ function RunsPageContent() {
                       <td className="px-5 py-3 font-mono text-[11px] tnum text-right whitespace-nowrap">
                         <CostCell cost={costs[run.id]} />
                       </td>
-                      <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap">
+                      <td
+                        className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right whitespace-nowrap"
+                        title={
+                          run.startedAt && run.status !== 'READY'
+                            ? formatDateTime(run.startedAt)
+                            : `created ${formatDateTime(run.createdAt)}`
+                        }
+                      >
                         {run.startedAt && run.status !== 'READY' ? (
                           timeAgo(run.startedAt, nowMs)
                         ) : (
-                          <span title={`created ${timeAgo(run.createdAt, nowMs)}`}>queued</span>
+                          <span>queued</span>
                         )}
                       </td>
                       <td className="px-2 py-3 text-center whitespace-nowrap">
@@ -912,7 +1118,14 @@ function RunsPageContent() {
               <button
                 type="button"
                 onClick={() =>
-                  void loadPage(statusFilter, Math.max(0, offset - PAGE_SIZE), actorFilter)
+                  void loadPage(
+                    statusFilter,
+                    Math.max(0, offset - PAGE_SIZE),
+                    actorFilter,
+                    timeRange,
+                    customSince,
+                    customUntil
+                  )
                 }
                 disabled={!canPrev || loading}
                 className="h-8 px-3 inline-flex items-center gap-1 border border-border rounded-sm hover:border-signal/40 hover:text-signal disabled:opacity-40 disabled:hover:border-border disabled:hover:text-muted-foreground"
@@ -921,7 +1134,16 @@ function RunsPageContent() {
               </button>
               <button
                 type="button"
-                onClick={() => void loadPage(statusFilter, offset + PAGE_SIZE, actorFilter)}
+                onClick={() =>
+                  void loadPage(
+                    statusFilter,
+                    offset + PAGE_SIZE,
+                    actorFilter,
+                    timeRange,
+                    customSince,
+                    customUntil
+                  )
+                }
                 disabled={!canNext || loading}
                 className="h-8 px-3 inline-flex items-center gap-1 border border-border rounded-sm hover:border-signal/40 hover:text-signal disabled:opacity-40 disabled:hover:border-border disabled:hover:text-muted-foreground"
               >
